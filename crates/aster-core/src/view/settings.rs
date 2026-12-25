@@ -10,7 +10,7 @@ use aster_gfx::render::{Color, Rect};
 use aster_gfx::text::{FontFamily, FontStyle, Gfx, TextBackend};
 use std::time::Instant;
 use super::profiles::ProfileFieldControl;
-use super::{G_CLOSE, baseline, wrapped_info, color_field, centered};
+use super::{G_CLOSE, baseline, wrapped_info, color_field, centered, focus_ring};
 
 fn card_lines(rows: &std::collections::BTreeMap<usize, Vec<String>>, item: usize) -> &[String] {
     rows.get(&item).map_or(&[], Vec::as_slice)
@@ -279,8 +279,8 @@ impl App {
         };
         g.dl.set_clip(Some(area));
         self.draw_page_tabs(g, controls, crate::control_motion::Tabs::Extensions, &layout.tabs, (usize::from(state.available), [t("Installed"), t("Available")]), ui);
-        if let Some(Target::Tab(tab)) = state.focus.filter(|target| *target != Target::Tab(state.available)) {
-            g.dl.outline(layout.tabs[usize::from(tab)], theme.accent, radius, border);
+        if let Some(Target::Tab(tab)) = state.focus {
+            focus_ring(&mut g.dl, layout.tabs[usize::from(tab)].inset(4.0 * s, 4.0 * s), radius - 4.0 * s, theme, s);
         }
         let field_label = if state.available { t("Extension index URL") } else { t("ZIP archive path") };
         self.draw_editor_field(g, layout.field, (field_label, &state.input), ProfileFieldControl::Text, state.editing, Some(Field::Extension));
@@ -603,7 +603,8 @@ impl App {
         let from = self.layers.start(&mut g.dl, layer, self.layers.opened(layer, geo.restart.is_some()), TOAST_OUT);
         if let Some(button) = geo.restart {
             g.dl.round_rect(button, if button.contains(mx, my) { theme.button_hover } else { theme.overlay }, radius);
-            g.dl.outline(button, theme.accent, radius, if page.selected == page.shown.len() { 2.0 * line } else { line });
+            g.dl.outline(button, theme.accent, radius, line);
+            if page.selected == page.shown.len() { focus_ring(&mut g.dl, button, radius, theme, s); }
             centered(g, button, t("Restart to apply"), ui, theme.text);
             self.layers.pop(&mut g.dl, layer, from, button, 0, TOAST_IN);
         }
@@ -878,7 +879,7 @@ impl App {
                             let y = baseline(g, c, ui);
                             g.text(track.x - (12.0 * s).round() - w, y, state, ui, ink, w);
                             if focused {
-                                g.dl.outline(Rect::new(track.x - 3.0 * s, track.y - 3.0 * s, track.w + 6.0 * s, track.h + 6.0 * s), theme.text, round + 3.0 * s, line);
+                                focus_ring(&mut g.dl, track, round, theme, s);
                             }
                         }
                         control => {

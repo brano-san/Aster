@@ -5076,3 +5076,43 @@ fn a_prompt_that_opens_during_a_drag_ends_it_once() {
     assert_eq!(a.drag, Drag::None);
     assert_eq!(a.config.appearance.profile_sidebar_width, 333.0);
 }
+
+#[test]
+fn keyboard_focus_is_visible_on_chosen_and_checked_controls() {
+    use aster_proto::ssh::*;
+    use crate::ssh_auth::Focus;
+    let shot = |a: &mut App, gfx: &mut Gfx<Mono>| { a.frame(gfx, false); a.frame(gfx, false); format!("{:?}", gfx.dl.instances) };
+    let mut config = Config::default();
+    config.appearance.animations = crate::config::Animations::Off;
+    config.profiles = vec![Profile { ssh: Some("ann@host".into()), builtin: false, ..Profile::new("custom:a", "A", "", &[]) }];
+    let mut a = crate::support::ready(config);
+    let mut gfx = Gfx::new(Mono, 1024);
+    a.on_event(Event::Focus(true));
+    a.open_tab(a.config.profiles[0].clone());
+    let pane = a.focused_pane().unwrap();
+    let mut form = crate::ssh_forward_form::ForwardForm::new(pane);
+    form.save = true;
+    a.ssh_forward_form = Some(form);
+    assert!(a.can_save_forward(pane));
+    let mut seen = Vec::new();
+    for focus in [99, 0, 4, crate::ssh_forward_form::SAVE, crate::ssh_forward_form::CANCEL, crate::ssh_forward_form::ADD] {
+        a.ssh_forward_form.as_mut().unwrap().focus = focus;
+        let picture = shot(&mut a, &mut gfx);
+        assert!(!seen.contains(&picture), "forward form focus {focus} looks like another state");
+        seen.push(picture);
+    }
+    a.ssh_forward_form = None;
+    let challenge = InteractiveChallenge { id: 1, name: String::new(), instructions: "Open https://example.test/device".into(), prompts: vec![InteractivePrompt { label: "Password".into(), echo: false }], remember: Some(0) };
+    a.ssh_event(pane, SshEvent::Challenge(challenge));
+    crate::support::settle(&mut a);
+    let link = a.ssh_auth[&pane].rows.iter().position(|row| matches!(row, crate::ssh_auth::Row::Link(_))).unwrap();
+    for remember in [false, true] {
+        a.ssh_auth.get_mut(&pane).unwrap().remember = remember;
+        a.ssh_auth.get_mut(&pane).unwrap().focus = Focus::Prompt(99);
+        let none = shot(&mut a, &mut gfx);
+        for focus in [Focus::Remember, Focus::Link(link)] {
+            a.ssh_auth.get_mut(&pane).unwrap().focus = focus;
+            assert!(shot(&mut a, &mut gfx) != none, "sign-in focus {focus:?} with remember {remember}");
+        }
+    }
+}

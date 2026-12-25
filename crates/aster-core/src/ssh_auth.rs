@@ -11,11 +11,18 @@ pub(crate) enum Row {
     Prompt(usize),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Focus {
+    Prompt(usize),
+    Link(usize),
+    Remember,
+}
+
 pub(crate) struct Panel {
     pub challenge: InteractiveChallenge,
     pub opened_at: Instant,
     pub rows: Vec<Row>,
-    pub focus: usize,
+    pub focus: Focus,
     pub remember: bool,
     pub pending: bool,
     values: Vec<String>,
@@ -51,7 +58,8 @@ impl Panel {
         }
         rows.extend((0..challenge.prompts.len()).map(Row::Prompt));
         let values = vec![String::new(); challenge.prompts.len()];
-        Self { challenge, opened_at, rows, values, focus: 0, remember: false, pending: false, scroll: 0 }
+        let focus = if challenge.prompts.is_empty() && challenge.remember.is_some() { Focus::Remember } else { Focus::Prompt(0) };
+        Self { challenge, opened_at, rows, values, focus, remember: false, pending: false, scroll: 0 }
     }
 
     pub(crate) fn display(&self, index: usize) -> String {
@@ -65,9 +73,20 @@ impl Panel {
 
     pub(crate) fn typed(&self, index: usize) -> usize { self.values[index].chars().count() }
 
+    pub(crate) fn field(&self) -> Option<usize> {
+        match self.focus {
+            Focus::Prompt(index) if index < self.values.len() => Some(index),
+            _ => None,
+        }
+    }
+
+    fn value(&mut self) -> Option<&mut String> {
+        self.field().map(|index| &mut self.values[index])
+    }
+
     fn insert(&mut self, text: &str) {
         if !self.pending {
-            if let Some(value) = self.values.get_mut(self.focus) {
+            if let Some(value) = self.value() {
                 value.extend(text.chars().filter(|c| !c.is_control()));
             }
         }
@@ -105,10 +124,33 @@ impl Panel {
     }
 
     fn step(&mut self, backwards: bool, capacity: usize) {
-        let count = (self.values.len() + usize::from(self.challenge.remember.is_some())).max(1);
-        self.focus = (self.focus + if backwards { count - 1 } else { 1 }) % count;
-        if let Some(row) = self.rows.iter().position(|row| matches!(row, Row::Prompt(index) if *index == self.focus)) {
+        let stops: Vec<_> = self.rows.iter().enumerate().filter_map(|(row, content)| match content {
+            Row::Text(_) => None,
+            Row::Link(_) => Some((Focus::Link(row), Some(row))),
+            Row::Prompt(index) => Some((Focus::Prompt(*index), Some(row))),
+        }).chain(self.challenge.remember.map(|_| (Focus::Remember, None))).collect();
+        if stops.is_empty() { return; }
+        let next = match stops.iter().position(|(focus, _)| *focus == self.focus) {
+            Some(at) => (at + if backwards { stops.len() - 1 } else { 1 }) % stops.len(),
+            None if backwards => stops.len() - 1,
+            None => 0,
+        };
+        let (focus, row) = stops[next];
+        self.focus = focus;
+        if let Some(row) = row {
             self.scroll = self.scroll.min(row).max((row + 1).saturating_sub(capacity));
+        }
+    }
+
+    fn scroll(&mut self, rows: isize, capacity: usize) {
+        self.scroll = self.scroll.saturating_add_signed(rows).min(self.rows.len().saturating_sub(capacity));
+    }
+
+    fn focused_link(&self) -> Option<&str> {
+        let Focus::Link(row) = self.focus else { return None };
+        match &self.rows[row] {
+            Row::Link(url) => Some(url),
+            _ => None,
         }
     }
 }
@@ -169,17 +211,27 @@ impl App {
         match key {
             Key::Escape | Key::Char('C') if key == Key::Escape || mods.ctrl => self.submit_ssh_auth(pane, false),
             _ if panel.pending => {}
+            Key::Enter | Key::Space if panel.focused_link().is_some() => {
+                let url = panel.focused_link().unwrap_or_default().to_owned();
+                self.push(Effect::Open(url));
+            }
             Key::Enter => self.submit_ssh_auth(pane, true),
+            Key::PageUp | Key::PageDown => {
+                let capacity = panel.geometry(bounds, s).capacity;
+                let page = capacity.max(1) as isize;
+                panel.scroll(if key == Key::PageUp { -page } else { page }, capacity);
+            }
             Key::Tab => panel.step(mods.shift, panel.geometry(bounds, s).capacity),
-            Key::Space if panel.focus == panel.values.len() && panel.challenge.remember.is_some() => panel.remember = !panel.remember,
+            Key::Space if panel.focus == Focus::Remember => panel.remember = !panel.remember,
             Key::Backspace => {
-                if let Some(value) = panel.values.get_mut(panel.focus) {
+                if let Some(value) = panel.value() {
                     if mods.ctrl { value.clear(); } else { value.pop(); }
                 }
             }
-            Key::Char('V') if mods.ctrl && panel.focus < panel.values.len() => {
+            Key::Char('V') if mods.ctrl && panel.field().is_some() => {
+                let Some(field) = panel.field() else { return };
                 self.vault_input_id = self.vault_input_id.wrapping_add(1);
-                self.ssh_auth_paste = Some((self.vault_input_id, pane, panel.challenge.id, panel.focus));
+                self.ssh_auth_paste = Some((self.vault_input_id, pane, panel.challenge.id, field));
                 self.push(Effect::RequestVaultPaste(self.vault_input_id));
             }
             _ => {}
@@ -208,7 +260,7 @@ impl App {
         if token != input { return false; }
         self.ssh_auth_paste = None;
         if self.focused_pane() == Some(pane) {
-            if let Some(panel) = self.ssh_auth.get_mut(&pane).filter(|p| p.challenge.id == challenge && p.focus == field) {
+            if let Some(panel) = self.ssh_auth.get_mut(&pane).filter(|p| p.challenge.id == challenge && p.field() == Some(field)) {
                 panel.insert(text);
                 self.dirty = true;
             }
@@ -229,7 +281,7 @@ impl App {
             else if geo.remember.is_some_and(|rect| rect.contains(x, y)) { panel.remember = !panel.remember; }
             else if let Some((index, _)) = geo.entries.iter().find(|(_, rect)| rect.contains(x, y)) {
                 match &panel.rows[*index] {
-                    Row::Prompt(index) => panel.focus = *index,
+                    Row::Prompt(index) => panel.focus = Focus::Prompt(*index),
                     Row::Link(url) => self.effects.push(Effect::Open(url.clone())),
                     Row::Text(_) => {}
                 }
@@ -244,7 +296,7 @@ impl App {
         let Some(panel) = self.ssh_auth.get_mut(&pane) else { return false };
         if !panel.pending {
             let capacity = panel.geometry(bounds, s).capacity;
-            panel.scroll = panel.scroll.saturating_add_signed(if dy > 0.0 { -2 } else { 2 }).min(panel.rows.len().saturating_sub(capacity));
+            panel.scroll(if dy > 0.0 { -2 } else { 2 }, capacity);
             self.dirty = true;
         }
         true

@@ -5,8 +5,7 @@ use crate::primary_selection::Field;
 use crate::theme::{badge_ink, color};
 use aster_gfx::render::{Color, Rect};
 use aster_gfx::text::{FontFamily, FontStyle, Gfx, TextBackend};
-use aster_vt::Rgb;
-use super::{G_PLUS, baseline, color_field, centered};
+use super::{G_PLUS, baseline, color_field, centered, focus_ring};
 
 #[derive(Clone, Copy)]
 pub(super) enum ProfileFieldControl {
@@ -193,7 +192,8 @@ impl App {
                 if let Some(checked) = field.checked() {
                     let r = Rect::new(slot.x, slot.y + 13.0 * s, 19.0 * s, 19.0 * s).snap();
                     g.dl.round_rect(r, if checked { theme.accent.alpha(0x48) } else { theme.surface }, 4.0 * s);
-                    g.dl.outline(r, if i == editor.focus || checked { theme.accent } else { theme.overlay_border }, 4.0 * s, line);
+                    g.dl.outline(r, if checked { theme.accent } else { theme.overlay_border }, 4.0 * s, line);
+                    if i == editor.focus { focus_ring(&mut g.dl, r, 4.0 * s, theme, s); }
                     let progress = controls.check(editor.tab, i, checked);
                     if progress > 0.0 {
                         let from = g.dl.instances.len();

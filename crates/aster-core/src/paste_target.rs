@@ -15,7 +15,7 @@ enum Destination {
     Sidebar(bool, crate::profile_sidebar::Focus),
     Transfer(PaneTransfer),
     Vault(u64, usize),
-    Auth(u64, usize),
+    Auth(u64, Option<usize>),
     Config(crate::config_editor::Side),
     Editor(u64, usize),
     Terminal(Vec<Recipient>),
@@ -104,7 +104,7 @@ impl App {
             return None;
         } else if self.ssh_auth_active() {
             let panel = self.ssh_auth.get(&pane?.0)?;
-            Destination::Auth(panel.challenge.id, panel.focus)
+            Destination::Auth(panel.challenge.id, panel.field())
         } else if let Some(id) = self.offered_pane() {
             Destination::Transfer(self.transfer(id))
         } else {

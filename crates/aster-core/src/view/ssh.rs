@@ -2,10 +2,10 @@ use crate::pointer::Owner;
 use crate::app::App;
 use crate::i18n::t;
 use crate::panes::PaneId;
-use aster_gfx::render::{Color, Rect};
+use aster_gfx::render::Rect;
 use aster_gfx::text::{FontFamily, FontStyle, Gfx, TextBackend};
 use std::time::Instant;
-use super::{spinner, baseline, wrapped_info, centered};
+use super::{spinner, baseline, wrapped_info, centered, focus_ring};
 
 impl App {
     pub(super) fn draw_ssh_toolbar<B: TextBackend>(&self, g: &mut Gfx<B>, pane: PaneId, toolbar: &crate::ssh_toolbar::Toolbar, open: bool) {
@@ -102,7 +102,8 @@ impl App {
         let button = |g: &mut Gfx<B>, rect: Rect, label: &str, selected: bool, focused: bool| {
             let color = if rect.contains(mx, my) { theme.button_hover } else if selected { theme.accent.alpha(0x38) } else { theme.surface };
             g.dl.round_rect(rect, color, 5.0 * s);
-            g.dl.outline(rect, if focused || selected { theme.accent } else { theme.overlay_border }, 5.0 * s, line);
+            g.dl.outline(rect, if selected { theme.accent } else { theme.overlay_border }, 5.0 * s, line);
+            if focused { focus_ring(&mut g.dl, rect, 5.0 * s, theme, s); }
             centered(g, rect, label, ui, theme.text);
         };
         let labels = [t("Local"), t("Remote"), t("Dynamic")];
@@ -148,7 +149,8 @@ impl App {
         let box_r = Rect::new(geo.save.x, geo.save.y + (geo.save.h - 15.0 * s) * 0.5, 15.0 * s, 15.0 * s).snap();
         let checked = can_save && form.save;
         g.dl.round_rect(box_r, if checked { theme.accent } else { theme.surface }, 3.0 * s);
-        g.dl.outline(box_r, if checked || can_save && (form.focus == SAVE || geo.save.contains(mx, my)) { theme.accent } else { theme.overlay_border }, 3.0 * s, line);
+        g.dl.outline(box_r, if checked || can_save && geo.save.contains(mx, my) { theme.accent } else { theme.overlay_border }, 3.0 * s, line);
+        if can_save && form.focus == SAVE { focus_ring(&mut g.dl, box_r, 3.0 * s, theme, s); }
         if checked {
             centered(g, box_r, "✓", small, theme.on_accent);
         }
@@ -157,7 +159,7 @@ impl App {
 
         if let Some(message) = form.error.or_else(|| (!can_save).then(|| t("Available for editable SSH profiles"))) {
             let y = baseline(g, geo.status, small);
-            let color = if form.error.is_some() { Color::rgb(if theme.dark { 0xFF9490 } else { 0xA52320 }) } else { theme.text_dim };
+            let color = if form.error.is_some() { theme.error } else { theme.text_dim };
             g.text(geo.status.x, y, message, small, color, geo.status.w);
         }
         button(g, geo.cancel, t("Cancel"), false, form.focus == CANCEL);
@@ -215,7 +217,7 @@ impl App {
     }
 
     pub(super) fn draw_ssh_auth<B: TextBackend>(&self, g: &mut Gfx<B>, pane: Rect, panel: &crate::ssh_auth::Panel, geo: crate::ssh_auth::Geometry, focused: bool, phase: Option<f32>) -> Rect {
-        use crate::ssh_auth::Row;
+        use crate::ssh_auth::{Focus, Row};
         let s = self.ui();
         let theme = self.theme;
         let ui = FontStyle::new(FontFamily::Ui, (13.0 * s).round(), false);
@@ -245,6 +247,7 @@ impl App {
                 Row::Text(text) => { g.text(row.x, y, text, ui, theme.text_dim, row.w); }
                 Row::Link(url) => {
                     if row.contains(mx, my) { g.dl.round_rect(row, theme.button_hover, radius); }
+                    if focused && panel.focus == Focus::Link(index) { focus_ring(&mut g.dl, row.inset(0.0, 4.0 * s), radius, theme, s); }
                     let w = g.measure(url, ui).min(row.w);
                     g.text(row.x, y, url, ui, theme.accent, row.w);
                     g.dl.rect(Rect::new(row.x, y + 2.0 * s, w, line), theme.accent);
@@ -254,7 +257,7 @@ impl App {
                     g.text(row.x, y, &panel.label(*index), ui, theme.text, caption - 6.0 * s);
                     let field = Rect::new(row.x + caption, row.y + 2.0 * s, row.w - caption, row.h - 4.0 * s);
                     g.dl.round_rect(field, theme.surface, 4.0 * s);
-                    let active = focused && panel.focus == *index;
+                    let active = focused && panel.field() == Some(*index);
                     g.dl.outline(field, if active { theme.accent } else { theme.overlay_border }, 4.0 * s, line);
                     let value = panel.display(*index);
                     let inner = field.inset(7.0 * s, 1.0 * s);
@@ -276,8 +279,8 @@ impl App {
         if let Some(row) = geo.remember {
             let check = Rect::new(row.x, row.y + 3.0 * s, 17.0 * s, 17.0 * s);
             g.dl.round_rect(check, if panel.remember { theme.accent.alpha(0x48) } else { theme.surface }, 3.0 * s);
-            let active = focused && panel.focus == panel.challenge.prompts.len();
-            g.dl.outline(check, if active || panel.remember { theme.accent } else { theme.overlay_border }, 3.0 * s, line);
+            g.dl.outline(check, if panel.remember { theme.accent } else { theme.overlay_border }, 3.0 * s, line);
+            if focused && panel.focus == Focus::Remember { focus_ring(&mut g.dl, check, 3.0 * s, theme, s); }
             if panel.remember { centered(g, check, "✓", ui, theme.text); }
             let y = baseline(g, row, ui);
             g.text(check.right() + 8.0 * s, y, t("Remember password"), ui, theme.text, row.w - 25.0 * s);

@@ -343,6 +343,8 @@ fn authentication_is_completed_through_its_nodes() {
     let field = focused(&mut app);
     assert_eq!((field.id, field.text.as_ref().unwrap().value.as_str()), (name.id, "ann"));
     let link = named(&mut app, "https://example.test/device");
+    app.on_event(Event::Accessibility(Action::Focus(link.id)));
+    assert_eq!(focused(&mut app).id, link.id);
     app.on_event(Event::Accessibility(Action::Invoke(link.id)));
     assert!(app.take_effects().iter().any(|effect| matches!(effect, Effect::Open(url) if url == "https://example.test/device")));
     let remember = named(&mut app, "Remember password");

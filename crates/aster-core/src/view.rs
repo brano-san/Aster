@@ -131,6 +131,12 @@ fn centered<B: TextBackend>(g: &mut Gfx<B>, r: Rect, text: &str, style: FontStyl
     g.text((r.x + (r.w - w) / 2.0).round(), y, text, style, c, r.w);
 }
 
+fn focus_ring(dl: &mut aster_gfx::render::DrawList, rect: Rect, radius: f32, theme: Theme, s: f32) {
+    let reach = 4.0 * s;
+    let ring = Rect::new(rect.x - reach, rect.y - reach, rect.w + 2.0 * reach, rect.h + 2.0 * reach);
+    dl.outline(ring, theme.text, radius + reach, (2.0 * s).round().max(1.0));
+}
+
 fn tab_badge_style(s: f32) -> FontStyle {
     FontStyle::new(FontFamily::Ui, (8.5 * s).round(), true)
 }

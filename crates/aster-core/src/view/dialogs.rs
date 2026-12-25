@@ -7,7 +7,7 @@ use crate::motion::{POP, UNFOLD};
 use aster_gfx::render::Rect;
 use aster_gfx::text::{FontFamily, FontStyle, Gfx, TextBackend};
 use super::profiles::ProfileFieldControl;
-use super::{baseline, wrapped_info, centered};
+use super::{baseline, wrapped_info, centered, focus_ring};
 
 impl App {
     pub(super) fn draw_paste_editor<B: TextBackend>(&mut self, g: &mut Gfx<B>) {
@@ -36,7 +36,8 @@ impl App {
             let label = if i < 5 { crate::paste_editor::Transform::ALL[i].label() } else if i == 7 && editor.document.is_some() { t("Save") } else if i == 7 { t("Paste") } else { t("Cancel") };
             let hover = rect.contains(self.layer_mouse(Owner::PasteEditor).0, self.layer_mouse(Owner::PasteEditor).1);
             g.dl.round_rect(rect, if i == 7 { theme.accent } else if hover { theme.button_hover } else { theme.tab_active }, 5.0 * s);
-            g.dl.outline(rect, if focus { theme.text } else { theme.overlay_border }, 5.0 * s, s.max(1.0));
+            g.dl.outline(rect, theme.overlay_border, 5.0 * s, s.max(1.0));
+            if focus { focus_ring(&mut g.dl, rect, 5.0 * s, theme, s); }
             centered(g, rect, label, ui, if i == 7 { theme.on_accent } else { theme.text });
         }
         g.dl.set_clip(None);

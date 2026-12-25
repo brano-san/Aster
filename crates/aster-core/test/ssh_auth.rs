@@ -92,3 +92,49 @@ fn a_challenge_tells_that_early_text_was_ignored() {
     assert!(!a.prompt_dropped_text(Owner::Authentication));
     assert_eq!(a.ssh_auth[&pane].display(0).chars().count(), 3);
 }
+
+#[test]
+fn the_sign_in_link_opens_from_the_keyboard_without_sending_an_answer() {
+    use aster_proto::ssh::SshEvent;
+    let url = "https://example.test/device";
+    let challenge = InteractiveChallenge { id: 4, name: String::new(), instructions: format!("Open {url}"),
+        prompts: vec![InteractivePrompt { label: "Code".into(), echo: true }], remember: Some(0) };
+    let mut a = crate::support::ready(crate::config::Config::default());
+    let pane = a.focused_pane().unwrap();
+    a.ssh_event(pane, SshEvent::Challenge(challenge));
+    crate::support::settle(&mut a);
+    crate::support::typed(&mut a, "42");
+    a.take_effects();
+    let mut stops = Vec::new();
+    for _ in 0..3 {
+        crate::support::press(&mut a, Key::Tab, Mods::NONE);
+        stops.push(a.ssh_auth[&pane].focus);
+        if a.ssh_auth[&pane].focused_link().is_some() {
+            crate::support::typed(&mut a, "x");
+            crate::support::press(&mut a, Key::Enter, Mods::NONE);
+        }
+    }
+    let link = a.ssh_auth[&pane].rows.iter().position(|row| matches!(row, Row::Link(_))).unwrap();
+    assert_eq!(stops, [Focus::Remember, Focus::Link(link), Focus::Prompt(0)]);
+    let effects = a.take_effects();
+    assert_eq!(effects.iter().filter(|e| matches!(e, Effect::Open(target) if target == url)).count(), 1);
+    assert!(!effects.iter().any(|e| matches!(e, Effect::SshInteractive { .. })));
+    assert!(!a.ssh_auth[&pane].pending);
+    assert_eq!(a.ssh_auth[&pane].display(0), "42");
+}
+
+#[test]
+fn long_instructions_scroll_from_the_keyboard() {
+    use aster_proto::ssh::SshEvent;
+    let instructions = (0..60).map(|i| format!("Line {i}")).collect::<Vec<_>>().join("\n");
+    let mut a = crate::support::ready(crate::config::Config::default());
+    let pane = a.focused_pane().unwrap();
+    a.layout = a.tabs[0].root.layout(a.chrome.content, a.ui());
+    a.ssh_event(pane, SshEvent::Challenge(InteractiveChallenge { id: 5, name: String::new(), instructions, prompts: Vec::new(), remember: None }));
+    crate::support::settle(&mut a);
+    crate::support::press(&mut a, Key::PageDown, Mods::NONE);
+    let down = a.ssh_auth[&pane].scroll;
+    assert!(down > 0);
+    crate::support::press(&mut a, Key::PageUp, Mods::NONE);
+    assert_eq!(a.ssh_auth[&pane].scroll, 0);
+}

@@ -4,7 +4,7 @@ use crate::i18n::{t, tf};
 use crate::input::{Event, MouseButton};
 use crate::panes::PaneId;
 use crate::pointer::Owner;
-use crate::ssh_auth::Row;
+use crate::ssh_auth::{Focus, Row};
 use crate::vault_settings::VaultDialog;
 use aster_gfx::render::Rect;
 use std::time::Instant;
@@ -155,7 +155,10 @@ impl App {
             let bounds = clipped(rect, window);
             match &panel.rows[index] {
                 Row::Text(_) => {}
-                Row::Link(url) => layer.add(nodes, Role::Button, Part::Item(index as u64), url, bounds).focusable = false,
+                Row::Link(url) => {
+                    let node = layer.add(nodes, Role::Button, Part::Item(index as u64), url, bounds);
+                    if panel.focus == Focus::Link(index) { focus = node.id; }
+                }
                 Row::Prompt(prompt) => {
                     let id = layer.id(Part::Item(index as u64));
                     let label = panel.label(*prompt);
@@ -164,14 +167,14 @@ impl App {
                     } else {
                         Node::secret(id, dialog, &label, bounds, panel.typed(*prompt))
                     });
-                    if *prompt == panel.focus { focus = id; }
+                    if panel.focus == Focus::Prompt(*prompt) { focus = id; }
                 }
             }
         }
         if let Some(rect) = geo.remember {
             let node = layer.add(nodes, Role::CheckBox, REMEMBER, t("Remember password"), clipped(rect, window));
             node.control_mut().checked = Some(panel.remember);
-            if panel.focus == panel.challenge.prompts.len() { focus = node.id; }
+            if panel.focus == Focus::Remember { focus = node.id; }
         }
         for (part, label, rect) in [(CONFIRM, t("Continue"), geo.submit), (LEAVE, t("Cancel"), geo.cancel)].into_iter().skip(usize::from(panel.pending)) {
             layer.add(nodes, Role::Button, part, label, clipped(rect, window)).focusable = false;
@@ -344,8 +347,12 @@ impl App {
                 let Some(pane) = self.focused_pane() else { return };
                 if let Some(panel) = self.ssh_host_keys.get_mut(&pane) {
                     panel.focus = chosen(panel.opened_at, panel.buttons().len()).unwrap_or(panel.focus);
-                } else if let Some(panel) = self.ssh_auth.get_mut(&pane).filter(|_| node.role == Role::CheckBox) {
-                    panel.focus = panel.challenge.prompts.len();
+                } else if let Some(panel) = self.ssh_auth.get_mut(&pane) {
+                    if node.role == Role::CheckBox {
+                        panel.focus = Focus::Remember;
+                    } else if let Some(row) = chosen(panel.opened_at, panel.rows.len()).filter(|&row| matches!(panel.rows[row], Row::Link(_))) {
+                        panel.focus = Focus::Link(row);
+                    }
                 }
             }
             Owner::Base | Owner::Switcher | Owner::Vault | Owner::PasteEditor | Owner::Forward | Owner::Overlay | Owner::Quick | Owner::Transfers
