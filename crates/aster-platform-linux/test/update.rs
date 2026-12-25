@@ -82,6 +82,7 @@ fn header_read_failure_is_not_an_empty_response() {
 
 #[test]
 fn a_process_started_after_us_is_not_the_one_we_wait_for() {
+    std::thread::sleep(Duration::from_millis(30));
     let mut later = std::process::Command::new("sleep").arg("30").spawn().unwrap();
     let start = Instant::now();
     wait_exit(later.id(), Duration::from_secs(5));
