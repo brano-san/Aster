@@ -110,3 +110,45 @@ fn update_reports_a_lock_that_stays_busy() {
     assert_eq!(result.err().unwrap().kind(), io::ErrorKind::WouldBlock);
     assert_eq!(pauses, 40);
 }
+
+fn age(path: &Path, days: u64) {
+    let mut options = OpenOptions::new();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.write(true).custom_flags(0x0200_0000);
+    }
+    #[cfg(unix)]
+    options.read(true);
+    let time = std::time::SystemTime::now() - std::time::Duration::from_secs(days * 86_400 + 60);
+    options.open(path).unwrap().set_modified(time).unwrap();
+}
+
+#[test]
+fn startup_removes_only_old_update_folders_without_saved_programs() {
+    let dir = crate::test_dir::TestDir::new("abandoned");
+    let live = dir.join("a");
+    fs::write(&live, b"program").unwrap();
+    let id = |n: u32| format!("aster-{n:032x}");
+    let folder = |name: String, files: &[String], days| {
+        let path = dir.join(name);
+        fs::create_dir(&path).unwrap();
+        for file in files { fs::write(path.join(file), b"x").unwrap(); }
+        if days != 0 { age(&path, days); }
+        path
+    };
+    let unpublished = ["operation".to_owned(), id(9) + ".new", "publishing-v1.1.2.3.tmp".to_owned(), "complete-v1.json".to_owned()];
+    let gone = [folder(id(1) + ".update", &[], 1), folder(id(2) + ".update", &unpublished, 1)];
+    let kept = [
+        folder(id(3) + ".update", &unpublished, 0),
+        folder(id(4) + ".update", &["operation".to_owned(), id(9) + ".backup"], 9),
+        folder(id(5) + ".update", &[id(9) + ".retained"], 9),
+        folder(id(6) + ".update", &["notes.txt".to_owned()], 9),
+        folder("aster-1.update".into(), &[], 9),
+        folder(id(7) + ".updates", &[], 9),
+    ];
+    crate::update::remove_old(&live);
+    for path in gone { assert!(!path.exists(), "{}", path.display()); }
+    for path in kept { assert!(path.exists(), "{}", path.display()); }
+    assert!(live.exists());
+}

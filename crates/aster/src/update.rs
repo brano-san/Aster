@@ -125,7 +125,7 @@ fn installation(exe: &Path) -> io::Result<Installation> {
 }
 
 pub fn remove_old(exe: &Path) {
-    let _lock = match installation(exe) {
+    let lock = match installation(exe) {
         Ok(lock) => lock,
         Err(error) => {
             tracing::warn!("update cleanup skipped for {}: {error}", exe.display());
@@ -135,6 +135,7 @@ pub fn remove_old(exe: &Path) {
     for old in old_files(exe) {
         let _ = fs::remove_file(old);
     }
+    if let Err(error) = lock.remove_abandoned() { tracing::warn!("update folders not checked for {}: {error}", exe.display()); }
 }
 
 pub fn writable(dir: &Path) -> bool {

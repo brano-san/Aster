@@ -4,6 +4,7 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 const PUBLISHING: &str = "publishing-v1.json";
 const COMPLETE: &str = "complete-v1.json";
@@ -28,6 +29,28 @@ fn generated(name: &str, suffix: &str) -> bool {
 
 fn unpublished(name: &str) -> bool {
     name == "operation" || generated(name, ".new") || aster_platform::atomic_file::is_temp(name, "publishing-v1")
+}
+
+fn abandoned(work: &Path, now: SystemTime) -> io::Result<bool> {
+    if !generated(&name(work)?, ".update") { return Ok(false); }
+    let meta = work.symlink_metadata()?;
+    if !meta.is_dir() || !aster_platform::atomic_file::is_stale(&meta, now) { return Ok(false); }
+    for entry in fs::read_dir(work)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if !entry.file_type()?.is_file() || !name.to_str().is_some_and(|name| unpublished(name) || matches!(name, PUBLISHING | COMPLETE)) { return Ok(false); }
+    }
+    Ok(true)
+}
+
+pub(super) fn remove_abandoned(dir: &Path, now: SystemTime) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if abandoned(&path, now).unwrap_or(false) {
+            if let Err(error) = fs::remove_dir_all(&path) { tracing::warn!("update folder retained at {}: {error}", path.display()); }
+        }
+    }
+    Ok(())
 }
 
 fn digest(path: &Path) -> io::Result<Option<[u8; 32]>> {

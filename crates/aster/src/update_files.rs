@@ -43,6 +43,10 @@ impl Installation {
         }
         Ok(Self { interrupted: false, _owner: owner, work, marker })
     }
+
+    pub fn remove_abandoned(&self) -> io::Result<()> {
+        journal::remove_abandoned(self.work.parent().unwrap(), std::time::SystemTime::now())
+    }
 }
 
 impl Drop for Installation {

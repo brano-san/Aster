@@ -237,6 +237,13 @@ fn run_window<P: Platform>(mut request: cli::Request, print_id: bool) -> Result<
     if !alone && delegated && delegated_requests.is_none() && P::delegated_instance_send(&request.encode()) {
         return Ok(());
     }
+    if let Some(dir) = config_dir::<P>() {
+        if let Err(error) = worker::spawn("aster-stale-files", move || {
+            if let Err(error) = aster_platform::atomic_file::remove_stale(dir, &["config", "session", "history", "sync-state", "sync-pending"], std::time::SystemTime::now()) {
+                tracing::warn!("temporary files not checked: {error}");
+            }
+        }) { tracing::warn!("temporary files not checked: {error}"); }
+    }
     let notice = config_dir::<P>().and_then(|dir| crash::begin(dir, P::create_pty_host_token).map_err(|e| tracing::warn!("crash reports: {e}")).ok()).unwrap_or_default();
     let offer_safe_mode = notice.offer_safe_mode && !safe_mode();
     let extension_startup = crash::ExtensionStartup::new(safe_mode(), offer_safe_mode);
