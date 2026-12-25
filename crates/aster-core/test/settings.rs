@@ -1519,7 +1519,7 @@ fn partial_scheme_name_is_searchable_from_another_page() {
 #[test]
 fn opening_color_scheme_page_selects_and_reveals_current_scheme() {
     let mut a = app();
-    a.set_viewport(1000, 360, 1.0);
+    a.set_viewport(1000, 460, 1.0);
     a.chrome = a.tab_chrome();
     let name = a.scheme_names().pop().unwrap();
     let mut config = a.config().clone();

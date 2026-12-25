@@ -115,7 +115,7 @@ impl App {
             .filter(|tab| affected.contains(&tab.focus)).map(|tab| (tab.key, self.tab_pick(tab))).collect();
         if updates.is_empty() { return; }
         let overlay = self.overlay.as_mut().unwrap();
-        let selected = overlay.selected_value();
+        let selected = overlay.selected_value().filter(|_| !overlay.on_fallback_row());
         let mut changed = false;
         for pick in &mut overlay.items {
             let Some(key) = pick.value.strip_prefix(TAB).and_then(|v| v.parse::<u64>().ok()) else { continue };

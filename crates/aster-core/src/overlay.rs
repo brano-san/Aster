@@ -509,7 +509,12 @@ impl Overlay {
         self.refilter();
     }
 
+    pub(crate) fn on_fallback_row(&self) -> bool {
+        self.selected == 0 && self.selected_pick().is_some_and(|pick| pick.action == PickAction::SearchSettings)
+    }
+
     pub(crate) fn replace_commands(&mut self, section: CommandSection, rows: Vec<Pick>) -> bool {
+        let fallback = self.on_fallback_row();
         let extra = self.items.split_off(self.base.min(self.items.len()));
         let start = self.items.partition_point(|p| p.section < section);
         let end = self.items.partition_point(|p| p.section <= section);
@@ -517,7 +522,7 @@ impl Overlay {
             self.items.extend(extra);
             return false;
         }
-        let selected = self.shown.get(self.selected).and_then(|&(index, _)| {
+        let selected = self.shown.get(self.selected).filter(|_| !fallback).and_then(|&(index, _)| {
             if index < start { return Some(index); }
             if index >= end { return Some(index - (end - start) + rows.len()); }
             let old = &self.items[index];
@@ -530,7 +535,8 @@ impl Overlay {
         true
     }
 
-    pub(crate) fn replace_results(&mut self, items: Vec<Pick>) {
+    pub(crate) fn replace_results(&mut self, mut items: Vec<Pick>) {
+        items.retain(|pick| pick.action != PickAction::SearchSettings);
         self.base = items.len();
         self.items = items;
         self.refilter();

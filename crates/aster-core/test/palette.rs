@@ -44,8 +44,8 @@ fn palette_includes_the_context_menu_paths_and_runs_the_same_action() {
     a.open_default_tab();
     for (parent, entries) in [("Tab", a.tab_menu_entries(a.active)), ("Terminal", a.terminal_menu_entries())] {
         for entry in entries {
-            if let Entry::Item { label, action, .. } = entry {
-                assert!(a.command_picks().iter().any(|p| p.label == format!("{parent} > {label}") && p.value == action.id()));
+            if let Entry::Item { label, action, enabled } = entry {
+                assert_eq!(a.command_picks().iter().any(|p| p.label == format!("{parent} > {label}") && p.value == action.id()), enabled, "{label}");
             }
         }
     }
@@ -59,7 +59,9 @@ fn palette_includes_the_context_menu_paths_and_runs_the_same_action() {
 
 #[test]
 fn palette_search_finds_english_paths_in_russian_and_formats_nested_paths() {
-    let a = app();
+    let mut a = app();
+    a.open_default_tab();
+    a.open_default_tab();
     crate::i18n::set_language("ru");
     let mut palette = Overlay::new(OverlayKind::Commands, a.command_picks());
     palette.set_query("Tab > Close other tabs");
@@ -90,7 +92,7 @@ fn settings_run_buttons_and_picker_window_commands_are_listed_and_bindable() {
             a.set_default_terminal_state(if *enable { State::Available } else { State::Selected });
             assert!(a.command_picks().iter().any(|pick| pick.value == action.id()));
         } else {
-            assert!(picks.iter().any(|pick| pick.value == action.id()));
+            assert_eq!(picks.iter().any(|pick| pick.value == action.id()), a.applicable(&action), "{action:?}");
         }
         let config = std::collections::BTreeMap::from([(action.id(), vec!["F8".to_owned()])]);
         let mut keymap = crate::keymap::Keymap::new(&config);
@@ -114,6 +116,8 @@ fn quit_uses_the_platforms_existing_application_exit_workflow() {
 #[test]
 fn hiding_an_action_removes_its_palette_aliases_and_preserves_the_binding() {
     let mut a = app();
+    a.open_default_tab();
+    a.open_default_tab();
     let mut config = Config::parse("[palette]\nhidden-commands = ['close-other-tabs', 'profile.shell']\n[hotkeys]\nclose-other-tabs = ['F8']").unwrap();
     a.set_config(config.clone());
     let picks = a.command_picks();
@@ -251,6 +255,9 @@ fn the_palette_hands_a_query_over_to_the_settings_search() {
     a.overlay.as_mut().unwrap().set_query("cursor blink zz");
     assert_eq!(labels(&a), [row]);
     a.refresh_dynamic_commands();
+    assert_eq!(labels(&a), [row]);
+    let items = std::mem::take(&mut a.overlay.as_mut().unwrap().items);
+    a.overlay.as_mut().unwrap().replace_results(items);
     assert_eq!(labels(&a), [row]);
     a.overlay.as_mut().unwrap().set_query("ctrl-shift-p");
     a.on_event(Event::Key { key: Key::Enter, mods: Mods::NONE, pressed: true });

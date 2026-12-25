@@ -1465,7 +1465,7 @@ impl App {
             CopyCommandAndOutput | SaveCommandOutput | RunCommandAgain => self.current_block_action(action),
             SearchCommandHistory => self.search_history(),
             CommandHistory => {
-                if let Some(pane) = self.focused_pane() {
+                if let Some(pane) = self.focused_pane().filter(|id| self.panes.contains_key(id)) {
                     self.close_search();
                     self.open_overlay(OverlayKind::CommandHistory(pane));
                 }
@@ -1571,7 +1571,7 @@ impl App {
             CycleLayout => self.cycle_layout(),
             NextHighlight => self.jump_highlight(false),
             PreviousHighlight => self.jump_highlight(true),
-            ShowMatches => { if let Some(pane) = self.focused_pane() { self.open_overlay(OverlayKind::Matches(pane)); } }
+            ShowMatches => { if let Some(pane) = self.focused_pane().filter(|id| self.panes.contains_key(id)) { self.open_overlay(OverlayKind::Matches(pane)); } }
             OpenOutputInSplit => self.open_output_in_split(),
             OpenBufferTab => self.open_buffer_in_tab(),
             NextBookmark => self.jump_bookmark(false),
