@@ -42,8 +42,14 @@ pub fn ssh_error(message: &str) -> String {
     if let Some(target) = message.strip_suffix(": permission denied") {
         return tf("{target}: permission denied", &[("target", target)]);
     }
-    if let Some((target, detail)) = message.strip_prefix("cannot connect to ").and_then(|s| s.split_once(": ")) {
+    if let Some((target, detail)) = message.strip_prefix("cannot connect to ").or_else(|| message.strip_prefix("Cannot connect to ")).and_then(|s| s.split_once(": ")) {
         return tf("Cannot connect to {target}: {error}", &[("target", target), ("error", detail)]);
+    }
+    if let Some(detail) = message.strip_prefix("Cannot use the connection: ") {
+        return tf("Cannot use the connection: {error}", &[("error", detail)]);
+    }
+    if let Some(detail) = message.strip_prefix("Connection lost: ") {
+        return tf("Connection lost: {error}", &[("error", detail)]);
     }
     if let Some(handshake) = message.strip_prefix("SSH handshake with ") {
         if let Some((host, detail)) = handshake.split_once(" failed: ") {
@@ -101,6 +107,9 @@ pub fn ssh_error(message: &str) -> String {
 pub fn platform_error(kind: ErrorKind, message: &str) -> String {
     let translated = platform_error_key(message);
     if translated != message { return translated.to_owned(); }
+    if let Some((command, detail)) = message.strip_prefix("cannot start ").and_then(|s| s.split_once(": ")) {
+        return tf("Cannot start {command}: {error}", &[("command", command), ("error", detail)]);
+    }
     match kind {
         ErrorKind::NotFound => tf("File or program not found: {error}", &[("error", message)]),
         ErrorKind::PermissionDenied => tf("Access denied: {error}", &[("error", message)]),

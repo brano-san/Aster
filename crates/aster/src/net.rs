@@ -44,6 +44,10 @@ impl Pty for Link {
     }
 }
 
+fn describe(message: &str) -> String {
+    format!("\x1b[31m{}\x1b[0m", aster_core::i18n::ssh_error(message))
+}
+
 pub fn connect(spec: &str, cols: u16, rows: u16, term: Option<&str>, stream: Option<&Stream>, connected: impl FnOnce() + Send + 'static) -> Spawned {
     let echo = stream.is_none_or(|s| s.input_mode() == InputMode::Normal);
     let processed = stream.is_some_and(|s| s.input_mode() == InputMode::LineHex || s.newlines_out.is_some());
@@ -54,13 +58,13 @@ pub fn connect(spec: &str, cols: u16, rows: u16, term: Option<&str>, stream: Opt
             let (output_tx, output) = crossbeam_channel::unbounded();
             let (input, _) = crossbeam_channel::unbounded();
             let (exit_tx, exit) = crossbeam_channel::bounded(1);
-            let _ = output_tx.send(format!("{message}\r\n").into_bytes());
+            let _ = output_tx.send(format!("{}\r\n", describe(&message)).into_bytes());
             let _ = exit_tx.send(1);
             return spawned(session::Connection { output, input: input.into(), exit }, encode);
         }
     };
     let options = Options { term: term.unwrap_or("xterm-256color").to_owned(), cols, rows, echo };
-    spawned(session::open_with(address, options, connected), encode)
+    spawned(session::open_with(address, options, describe, connected), encode)
 }
 
 fn spawned(connection: session::Connection, encode: fn(Vec<u8>) -> Input) -> Spawned {

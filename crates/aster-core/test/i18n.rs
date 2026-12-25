@@ -270,6 +270,9 @@ fn localized_diagnostics_preserve_targets_and_driver_details() {
     assert_eq!(ssh_error("The remote file may be incomplete: /conf: failure"), "Удалённый файл может быть записан не полностью: /conf: failure");
     assert_eq!(ssh_error("unclassified detail"), "unclassified detail");
     assert_eq!(platform_error(std::io::ErrorKind::PermissionDenied, "detail 17"), "Доступ запрещён: detail 17");
+    assert_eq!(platform_error(std::io::ErrorKind::NotFound, "cannot start C:\\a b\\x.exe: no such file"), "Не удалось запустить C:\\a b\\x.exe: no such file");
+    assert_eq!(ssh_error("Cannot connect to 127.0.0.1:1: refused"), "Не удалось подключиться к 127.0.0.1:1: refused");
+    assert_eq!(ssh_error("Connection lost: reset"), "Соединение потеряно: reset");
     assert_eq!(platform_error(std::io::ErrorKind::Other, "The administrator request was declined"), "Запрос прав администратора отклонён");
     set_language("en");
 }

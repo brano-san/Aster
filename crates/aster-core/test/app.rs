@@ -4983,6 +4983,25 @@ fn a_lost_session_ends_like_an_exited_one() {
 }
 
 #[test]
+fn a_failed_start_says_what_a_key_does_next() {
+    use crate::profile::OnExit;
+    let failed = |a: &mut App| {
+        let pane = a.focused_pane().unwrap();
+        a.spawn_failed(pane, "no such program");
+        let text = a.panes[&pane].terminal.lock().buffer_text();
+        (pane, text)
+    };
+    let (mut a, _) = working_session(OnExit::Auto);
+    let (pane, text) = failed(&mut a);
+    assert!(text.contains("no such program") && text.contains("Press any key to close"), "{text}");
+    a.write(pane, b"x".to_vec());
+    assert!(!a.panes.contains_key(&pane));
+    a.run_command(&["missing".into()], None);
+    let text = failed(&mut a).1;
+    assert!(text.contains("Enter to rerun") && !text.contains("to close"), "{text}");
+}
+
+#[test]
 fn a_restart_drops_the_old_session_without_reporting_its_command() {
     use crate::{close::CommandWatch, profile::OnExit};
     let (mut a, pane) = working_session(OnExit::Keep);

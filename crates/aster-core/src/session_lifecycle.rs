@@ -260,7 +260,13 @@ impl App {
                 self.settle_ended_session(pane, None);
                 self.end_session_state(pane);
                 self.end_file_transfers(pane);
-                if let Some(p) = self.panes.get_mut(&pane) { p.exited = Some(None); }
+                if let Some(p) = self.panes.get_mut(&pane) {
+                    p.exited = Some(None);
+                    let hint = if p.task_launch.is_some() { Some("[Enter to rerun, S to open shell here.]") }
+                        else if p.reconnects_on_key() { Some("[Press any key to reconnect.]") }
+                        else if p.profile.viewer { None } else { Some("[Press any key to close.]") };
+                    if let Some(hint) = hint { p.terminal.lock().feed(format!("\r\n\x1b[0;2m{}\x1b[0m\r\n", crate::i18n::t(hint)).as_bytes()); }
+                }
                 self.dirty = true;
             } else {
                 self.exited(pane, None);

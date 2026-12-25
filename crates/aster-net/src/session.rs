@@ -94,11 +94,12 @@ struct Shared {
     output: Sender<Vec<u8>>,
     stop: Arc<ShutdownSignal>,
     closing: AtomicBool,
+    describe: fn(&str) -> String,
 }
 
 impl Shared {
-    fn print(&self, text: String) {
-        let _ = self.output.try_send(text.into_bytes());
+    fn fail(&self, lead: &str, message: &str) {
+        let _ = self.output.try_send(format!("{lead}{}\r\n", (self.describe)(message)).into_bytes());
     }
 
     fn enqueue(&self, queue: &Sender<Vec<u8>>, mut data: Vec<u8>) -> bool {
@@ -114,16 +115,16 @@ impl Shared {
 }
 
 pub fn open(address: Address, options: Options) -> Connection {
-    open_with(address, options, || {})
+    open_with(address, options, str::to_owned, || {})
 }
 
-pub fn open_with(address: Address, options: Options, connected: impl FnOnce() + Send + 'static) -> Connection {
-    open_with_reader(address, options, connected, |read| thread::Builder::new().name("net-reader".to_owned()).spawn(read))
+pub fn open_with(address: Address, options: Options, describe: fn(&str) -> String, connected: impl FnOnce() + Send + 'static) -> Connection {
+    open_with_reader(address, options, describe, connected, |read| thread::Builder::new().name("net-reader".to_owned()).spawn(read))
 }
 
 type Reader = Box<dyn FnOnce() -> u32 + Send>;
 
-fn open_with_reader(address: Address, options: Options, connected: impl FnOnce() + Send + 'static, spawn: impl FnOnce(Reader) -> std::io::Result<thread::JoinHandle<u32>> + Send + 'static) -> Connection {
+fn open_with_reader(address: Address, options: Options, describe: fn(&str) -> String, connected: impl FnOnce() + Send + 'static, spawn: impl FnOnce(Reader) -> std::io::Result<thread::JoinHandle<u32>> + Send + 'static) -> Connection {
     let (output_tx, output) = bounded(QUEUE_BLOCKS);
     let (input, input_rx) = unbounded();
     let input = InputSender::from(input);
@@ -139,6 +140,7 @@ fn open_with_reader(address: Address, options: Options, connected: impl FnOnce()
             output: output_tx,
             stop: stop.clone(),
             closing: AtomicBool::new(false),
+            describe,
         });
         let code = match crate::connect::connect(address.host.clone(), address.port, stop.dial.clone(), CONNECT_TIMEOUT) {
             Ok(stream) => {
@@ -154,7 +156,7 @@ fn open_with_reader(address: Address, options: Options, connected: impl FnOnce()
             }
             Err(_) if stop.requested.load(Ordering::SeqCst) => 0,
             Err(error) => {
-                shared.print(format!("Cannot connect to {}: {error}\r\n", address.authority()));
+                shared.fail("", &format!("Cannot connect to {}: {error}", address.authority()));
                 1
             }
         };
@@ -171,12 +173,12 @@ fn run(stream: &TcpStream, shared: &Arc<Shared>, input: &Receiver<Input>, spawn:
     let mut reader = match stream.try_clone() {
         Ok(reader) => reader,
         Err(error) => {
-            shared.print(format!("Cannot use the connection: {error}\r\n"));
+            shared.fail("", &format!("Cannot use the connection: {error}"));
             return 1;
         }
     };
     if let Err(error) = reader.set_read_timeout(Some(Duration::from_secs(1))).and_then(|_| stream.set_write_timeout(Some(WRITE_TIMEOUT))) {
-        shared.print(format!("Cannot use the connection: {error}\r\n"));
+        shared.fail("", &format!("Cannot use the connection: {error}"));
         return 1;
     }
     let (wire_tx, wire) = bounded::<Vec<u8>>(QUEUE_BLOCKS);
@@ -191,7 +193,7 @@ fn run(stream: &TcpStream, shared: &Arc<Shared>, input: &Receiver<Input>, spawn:
     let reader = match reader {
         Ok(reader) => reader,
         Err(error) => {
-            shared.print(format!("Cannot use the connection: {error}\r\n"));
+            shared.fail("", &format!("Cannot use the connection: {error}"));
             return 1;
         }
     };
@@ -214,7 +216,7 @@ fn read_loop(stream: &mut TcpStream, shared: &Shared, wire: &Sender<Vec<u8>>) ->
             Err(error) if matches!(error.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::TimedOut) => continue,
             Err(error) if matches!(error.kind(), ErrorKind::ConnectionAborted | ErrorKind::NotConnected) => return 0,
             Err(error) => {
-                shared.print(format!("\r\nConnection lost: {error}\r\n"));
+                shared.fail("\r\n", &format!("Connection lost: {error}"));
                 return 1;
             }
         };
@@ -253,7 +255,7 @@ fn write_loop<W: Write>(stream: &mut W, shared: &Shared, input: &Receiver<Input>
     let send = |stream: &mut W, bytes: &[u8]| {
         let sent = stream.write_all(bytes).and_then(|()| stream.flush());
         if let Err(error) = &sent {
-            shared.print(format!("\r\nConnection lost: {error}\r\n"));
+            shared.fail("\r\n", &format!("Connection lost: {error}"));
         }
         sent.is_ok()
     };

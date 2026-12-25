@@ -51,3 +51,12 @@ fn profile_processed_input_reaches_socket_once() {
         }
     });
 }
+
+#[test]
+fn a_refused_connection_is_reported_in_red() {
+    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let mut spawned = connect(&format!("telnet://127.0.0.1:{port}"), 80, 24, None, None, || {});
+    let mut text = String::new();
+    spawned.reader.read_to_string(&mut text).unwrap();
+    assert!(text.starts_with(&format!("\x1b[31mCannot connect to 127.0.0.1:{port}: ")) && text.ends_with("\x1b[0m\r\n"), "{text:?}");
+}
