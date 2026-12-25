@@ -24,6 +24,10 @@ pub mod open_queue;
 pub mod byte_credit;
 pub mod text_index;
 
+#[cfg(test)]
+#[path = "../test/prerequisite.rs"]
+mod prerequisite;
+
 use aster_core::input::{CursorIcon, Event, HitArea, PasteTarget};
 use aster_core::profile::Profile;
 use aster_gfx::atlas::Slot;
