@@ -132,3 +132,138 @@ fn a_refused_https_address_is_not_called_missing() {
         assert_eq!(a.sync_status_text(), "The address must start with https://");
     }
 }
+
+const RICH: &str = "version = 2\ntab-rules-override-profile = false\n[terminal]\nfont-size = 15.0\n[logging]\nmode = 'raw-bytes'\nfolder = 'C:\\logs'\nfile-name = 'a.log'\n[vault]\nremember-minutes = 3\n[extensions]\nindex-url = 'https://a.example/i.json'\ndisabled = ['x']\n[key-tables.move]\ntimeout-ms = 5\n[snippets.s]\ntext = 't'\n[[macros]]\nname = 'm'\nsteps = ['copy']\n[[env-sets]]\nname = 'e'\nvars = { TOKEN = 'plain' }\n[hotkeys]\n'macro.1' = ['F5']\n";
+
+mod before_section_list {
+    use super::*;
+
+    #[derive(Deserialize)]
+    struct OldHeader {
+        #[serde(rename = "machine")]
+        _machine: String,
+        #[serde(rename = "saved")]
+        _saved: u64,
+        schema: u32,
+        #[serde(default)]
+        parts: Option<Vec<Part>>,
+    }
+
+    fn keys(part: Part) -> &'static [&'static str] {
+        match part {
+            Part::Shortcuts => &["hotkeys"],
+            Part::Appearance => &["appearance", "colors", "color-schemes", "window", "dock"],
+            Part::Profiles => &["profiles", "hidden-profiles", "builtin-profiles", "groups", "profile-defaults"],
+            Part::Terminal => &["terminal", "input", "ssh", "panes", "mouse"],
+            Part::Vault => &["vault"],
+        }
+    }
+
+    pub fn merge(local: &str, remote: &str, parts: &[Part]) -> Table {
+        let mut local = read_local(local).unwrap();
+        let remote: Table = toml::from_str(remote).unwrap();
+        let header: OldHeader = remote["sync"].clone().try_into().unwrap();
+        check_schema(header.schema).unwrap();
+        let remote = config_schema::migrate(Value::Table(remote), header.schema);
+        for &part in parts.iter().filter(|part| header.parts.as_ref().is_none_or(|parts| parts.contains(part))) {
+            for &key in keys(part) {
+                let next = remote.get(key).and_then(|value| filter_shared(key, value).unwrap());
+                local.remove(key);
+                if let Some(value) = next { local.insert(key.into(), value); }
+            }
+        }
+        local
+    }
+}
+
+const NEW_SNAPSHOT: &str = r#"tab-rules-override-profile = false
+
+[[macros]]
+name = "m"
+steps = ["copy"]
+
+[extensions]
+index-url = "https://a.example/i.json"
+
+[hotkeys]
+"macro.1" = ["F5"]
+
+[key-tables.move]
+timeout-ms = 5
+
+[logging]
+file-name = "a.log"
+mode = "raw-bytes"
+
+[snippets.s]
+text = "t"
+
+[sync]
+machine = "desk"
+parts = ["shortcuts", "appearance", "profiles", "terminal"]
+saved = 9
+schema = 2
+sections = ["hotkeys", "key-tables", "macros", "appearance", "colors", "color-schemes", "window", "dock", "font", "profiles", "hidden-profiles", "builtin-profiles", "groups", "profile-defaults", "tab-rules", "tab-rules-override-profile", "terminal", "ssh", "panes", "mouse", "accessibility", "clipboard", "quick-select", "snippets", "highlights", "privacy", "logging", "notifications", "palette", "picker", "power", "extensions"]
+
+[terminal]
+font-size = 15.0
+"#;
+
+#[test]
+fn a_snapshot_lists_its_sections_and_the_previous_version_reads_it() {
+    let snapshot = extract_at(RICH, &Part::DEFAULT, "desk", 9).unwrap();
+    assert_eq!(toml::from_str::<Table>(&snapshot).unwrap(), toml::from_str::<Table>(NEW_SNAPSHOT).unwrap());
+    let local = "version = 2\n[logging]\nmode = 'plain-text'\n[terminal]\nfont-size = 9.0\n[hotkeys]\ncopy = ['F1']\n[snippets.mine]\ntext = 'x'";
+    let merged = before_section_list::merge(local, NEW_SNAPSHOT, &Part::DEFAULT);
+    assert_eq!(merged["terminal"]["font-size"].as_float(), Some(15.0));
+    assert!(merged["hotkeys"].get("macro.1").is_some() && merged["hotkeys"].get("copy").is_none());
+    assert_eq!((merged["logging"]["mode"].as_str(), merged["snippets"]["mine"]["text"].as_str()), (Some("plain-text"), Some("x")));
+    assert!(!merged.contains_key("macros"));
+    crate::config::Config::parse(&toml::to_string(&merged).unwrap()).unwrap();
+}
+
+#[test]
+fn a_snapshot_without_the_list_touches_only_the_sections_it_knew() {
+    let old = "[terminal]\nfont-size = 11.0\n[sync]\nmachine = 'laptop'\nsaved = 5\nschema = 2\nparts = ['shortcuts', 'appearance', 'profiles', 'terminal']\n";
+    let merged: Table = toml::from_str(&merge(RICH, old, &Part::ALL).unwrap()).unwrap();
+    let mut expected = read_local(RICH).unwrap();
+    expected["terminal"].as_table_mut().unwrap().insert("font-size".into(), Value::Float(11.0));
+    expected.remove("hotkeys");
+    assert_eq!(merged, expected);
+    assert_eq!(keep_new_sections(RICH, old, &Part::ALL).unwrap(), (old.to_owned(), false));
+}
+
+#[test]
+fn a_full_snapshot_moves_everything_but_what_belongs_to_the_machine() {
+    let snapshot = extract_at(RICH, &Part::ALL, "desk", 9).unwrap();
+    let merged: Table = toml::from_str(&merge("[logging]\nfolder = '/var/mine'\n[extensions]\ndisabled = ['y']\n[vault]\nremember-minutes = 8\n[clipboard]\npaste-images = false", &snapshot, &Part::ALL).unwrap()).unwrap();
+    assert_eq!((merged["logging"]["folder"].as_str(), merged["logging"]["mode"].as_str()), (Some("/var/mine"), Some("raw-bytes")));
+    assert_eq!((merged["extensions"]["disabled"][0].as_str(), merged["extensions"]["index-url"].as_str()), (Some("y"), Some("https://a.example/i.json")));
+    assert_eq!(merged["vault"]["remember-minutes"].as_integer(), Some(8));
+    assert!(merged.contains_key("macros") && merged.contains_key("key-tables") && !merged.contains_key("clipboard"));
+    assert!(!snapshot.contains("env-sets") && !snapshot.contains("logs") && !snapshot.contains("remember-minutes"));
+}
+
+#[test]
+fn the_first_exchange_of_new_sections_keeps_what_only_one_side_has() {
+    let remote = extract_at("[terminal]\nfont-size = 11.0\n[quick-select]\npatterns = ['x']\n[logging]\nmode = 'raw-bytes'\nfile-name = 'a.log'", &Part::DEFAULT, "laptop", 5).unwrap();
+    let (source, differs) = keep_new_sections(RICH, &remote, &Part::DEFAULT).unwrap();
+    assert!(!differs);
+    let merged: Table = toml::from_str(&merge(RICH, &source, &Part::DEFAULT).unwrap()).unwrap();
+    assert!(merged.contains_key("snippets") && merged.contains_key("macros") && merged.contains_key("quick-select"));
+    assert!(!merged.contains_key("hotkeys"), "sections known before follow the snapshot as they did");
+    let other = extract_at("[snippets.s]\ntext = 'other'", &Part::DEFAULT, "laptop", 5).unwrap();
+    assert!(keep_new_sections(RICH, &other, &Part::DEFAULT).unwrap().1);
+}
+
+#[test]
+fn every_config_section_is_synced_or_known_to_stay_on_the_machine() {
+    const LOCAL_SECTIONS: [&str; 7] = ["version", "include", "system", "updates", "sync", "snapshots", "env-sets"];
+    let shape = format!("{:#?}", crate::config::Config::default());
+    let mut sections: Vec<_> = shape.lines().filter_map(|line| line.strip_prefix("    ")).filter(|line| !line.starts_with(' ')).filter_map(|line| line.split_once(':'))
+        .map(|(name, _)| name.replace('_', "-")).filter(|name| !["included", "layers"].contains(&name.as_str())).collect();
+    let mut placed: Vec<_> = Part::ALL.iter().flat_map(|part| part.keys()).chain(&LOCAL_SECTIONS).map(|name| (*name).to_owned()).collect();
+    sections.sort();
+    placed.sort();
+    assert_eq!(sections, placed);
+}

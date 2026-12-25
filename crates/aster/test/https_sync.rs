@@ -39,7 +39,7 @@ fn automatic_parts_change_does_not_replace_remote() {
     let mut prefs = Preferences { backend: Backend::Https, url: "https://sync.example/config".into(),
         parts: vec![Part::Profiles, Part::Appearance], ..Default::default() };
     let remote = Document { text: String::new(), tag: Some("tag".into()) };
-    let baseline = Baseline { tag: remote.tag.clone(), local: "unchanged".into(), target: target(&prefs), saved: None };
+    let baseline = Baseline { tag: remote.tag.clone(), local: "unchanged".into(), target: target(&prefs), saved: None, sections: true };
     assert_eq!(automatic(&remote, Some(&baseline), "changed", &prefs), Direction::Upload);
     prefs.automatic = true;
     assert_eq!(automatic(&remote, Some(&baseline), "unchanged", &prefs), Direction::Nothing);
@@ -213,5 +213,27 @@ fn a_damaged_baseline_ends_in_a_comparison_or_a_question() {
         fixture.sync(Operation::KeepLocal(Some("\"2\"".into())), Answer::Normal).unwrap();
         assert_eq!((fixture.local(), fixture.remote()), (0.6, 0.6));
         assert!(fixture.automatic().unwrap().saved.is_none());
+    }
+}
+
+#[test]
+fn the_first_https_pass_with_a_section_list_asks_only_about_a_real_difference() {
+    for (remote, conflict) in [(None, false), (Some("[appearance]\nopacity = 0.8\n[colors]\n"), false), (Some("[appearance]\nopacity = 0.8\n[font]\nthicken = false\nfaint-opacity = 0.5\n"), true)] {
+        let fixture = Fixture::new("https-sections");
+        let mut config = aster_core::config::Config::parse(&std::fs::read_to_string(fixture.config()).unwrap()).unwrap();
+        config.font.thicken = true;
+        std::fs::write(fixture.config(), config.to_text()).unwrap();
+        let old = sync::extract_unlisted(&config.to_text(), &fixture.prefs.parts).unwrap();
+        fixture.store(old.clone());
+        let base = Baseline { tag: Some("\"1\"".into()), local: digest(&old), target: target(&fixture.prefs), saved: Some(3), sections: false };
+        save(&fixture.state(), &base).unwrap();
+        if let Some(remote) = remote { fixture.store(sync::extract_at(remote, &fixture.prefs.parts, "Laptop", 7).unwrap()); }
+        let result = fixture.automatic();
+        assert_eq!(result.is_err(), conflict);
+        let config = aster_core::config::Config::parse(&std::fs::read_to_string(fixture.config()).unwrap()).unwrap();
+        assert!(config.font.thicken);
+        assert_eq!(config.appearance.opacity, if remote.is_some() && !conflict { 0.8 } else { 0.4 });
+        if remote.is_none() { assert!(fixture.stored.borrow().as_ref().unwrap().0.contains("thicken")); }
+        if !conflict { assert!(fixture.automatic().unwrap().saved.is_none()); }
     }
 }

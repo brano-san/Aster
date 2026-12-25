@@ -268,14 +268,18 @@ impl Part {
 
     fn keys(self) -> &'static [&'static str] {
         match self {
-            Self::Shortcuts => &["hotkeys"],
-            Self::Appearance => &["appearance", "colors", "color-schemes", "window", "dock"],
-            Self::Profiles => &["profiles", "hidden-profiles", "builtin-profiles", "groups", "profile-defaults"],
-            Self::Terminal => &["terminal", "input", "ssh", "panes", "mouse"],
+            Self::Shortcuts => &["hotkeys", "key-tables", "macros"],
+            Self::Appearance => &["appearance", "colors", "color-schemes", "window", "dock", "font"],
+            Self::Profiles => &["profiles", "hidden-profiles", "builtin-profiles", "groups", "profile-defaults", "tab-rules", "tab-rules-override-profile"],
+            Self::Terminal => &["terminal", "ssh", "panes", "mouse", "accessibility", "clipboard", "quick-select", "snippets", "highlights", "privacy", "logging",
+                "notifications", "palette", "picker", "power", "extensions"],
             Self::Vault => &["vault"],
         }
     }
 }
+
+const UNLISTED_SECTIONS: [&str; 16] = ["hotkeys", "appearance", "colors", "color-schemes", "window", "dock", "profiles", "hidden-profiles", "builtin-profiles",
+    "groups", "profile-defaults", "terminal", "ssh", "panes", "mouse", "vault"];
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Metadata {
@@ -291,6 +295,14 @@ struct Header {
     schema: u32,
     #[serde(default)]
     parts: Option<Vec<Part>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sections: Option<Vec<String>>,
+}
+
+impl Header {
+    fn carries(&self, section: &str) -> bool {
+        self.sections.as_ref().map_or_else(|| UNLISTED_SECTIONS.contains(&section), |sections| sections.iter().any(|name| name == section))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -356,6 +368,8 @@ fn shared_field(table: &str, key: &str) -> bool {
         ("window" | "appearance", "x" | "y" | "left" | "top" | "width" | "height" | "position" | "size" | "maximized" | "monitor")
         | ("appearance", "background-image")
         | ("dock", "screen")
+        | ("logging", "folder")
+        | ("extensions", "disabled")
         | ("ssh", "agent-pipe" | "windows-agent" | "x11-display")
     )
 }
@@ -392,18 +406,40 @@ pub fn extract(local_toml: &str, parts: &[Part]) -> String {
 }
 
 pub fn extract_at(local_toml: &str, parts: &[Part], machine: &str, saved: u64) -> Result<String, String> {
+    let sections = parts.iter().flat_map(|part| part.keys()).map(|&key| key.to_owned()).collect();
+    write_snapshot(local_toml, Header { machine: machine.into(), saved, schema: CURRENT, parts: Some(parts.to_vec()), sections: Some(sections) })
+}
+
+pub fn extract_unlisted(local_toml: &str, parts: &[Part]) -> Result<String, String> {
+    write_snapshot(local_toml, Header { machine: String::new(), saved: 0, schema: CURRENT, parts: Some(parts.to_vec()), sections: None })
+}
+
+fn write_snapshot(local_toml: &str, header: Header) -> Result<String, String> {
     let local = read_local(local_toml)?;
     let mut snapshot = Table::new();
-    for &part in parts {
-        for &key in part.keys() {
-            if let Some(value) = local.get(key).map(|value| filter_shared(key, value)).transpose()?.flatten() {
-                snapshot.insert(key.into(), value);
-            }
+    for &key in header.parts.iter().flatten().flat_map(|part| part.keys()).filter(|key| header.carries(key)) {
+        if let Some(value) = local.get(key).map(|value| filter_shared(key, value)).transpose()?.flatten() {
+            snapshot.insert(key.into(), value);
         }
     }
-    let header = Header { machine: machine.into(), saved, schema: CURRENT, parts: Some(parts.to_vec()) };
     snapshot.insert("sync".into(), Value::try_from(header).map_err(|_| invalid_document())?);
     toml::to_string_pretty(&snapshot).map_err(|_| invalid_document())
+}
+
+pub fn keep_new_sections(local_toml: &str, remote_toml: &str, parts: &[Part]) -> Result<(String, bool), String> {
+    let mut remote: Table = toml::from_str(remote_toml).map_err(|_| invalid_document())?;
+    let mut header = read_header(&remote)?;
+    let Some(sections) = header.sections.as_mut() else { return Ok((remote_toml.to_owned(), false)) };
+    let local: Table = toml::from_str(&extract_at(local_toml, parts, "", 0)?).map_err(|_| invalid_document())?;
+    let mut differs = false;
+    sections.retain(|name| match (local.get(name), remote.get(name)) {
+        _ if UNLISTED_SECTIONS.contains(&name.as_str()) => true,
+        (Some(_), None) => false,
+        (Some(mine), Some(theirs)) => { differs |= mine != theirs; true }
+        (None, _) => true,
+    });
+    remote.insert("sync".into(), Value::try_from(header).map_err(|_| invalid_document())?);
+    Ok((toml::to_string_pretty(&remote).map_err(|_| invalid_document())?, differs))
 }
 
 pub fn merge(local_toml: &str, remote_toml: &str, parts: &[Part]) -> Result<String, String> {
@@ -414,7 +450,7 @@ pub fn merge(local_toml: &str, remote_toml: &str, parts: &[Part]) -> Result<Stri
     let remote = config_schema::migrate(Value::Table(remote), header.schema);
     for &part in parts {
         if header.parts.as_ref().is_some_and(|parts| !parts.contains(&part)) { continue; }
-        for &key in part.keys() {
+        for &key in part.keys().iter().filter(|key| header.carries(key)) {
             let mut next = remote.get(key).map(|value| filter_shared(key, value)).transpose()?.flatten();
             if let Some(previous) = local.remove(key).and_then(|value| match value { Value::Table(table) => Some(table), _ => None }) {
                 let fields = previous.into_iter().filter(|(field, _)| !shared_field(key, field)).collect::<Table>();

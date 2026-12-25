@@ -12,6 +12,8 @@ struct Baseline {
     target: String,
     #[serde(default)]
     saved: Option<u64>,
+    #[serde(default)]
+    sections: bool,
 }
 
 fn target(prefs: &Preferences) -> String {
@@ -28,6 +30,8 @@ struct Sent {
     text: String,
     local: String,
     target: String,
+    #[serde(default)]
+    sections: bool,
 }
 
 fn load<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<Option<T>>, Issue> {
@@ -132,7 +136,7 @@ fn exchange(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machi
     let state = load::<Baseline>(&state_path)?;
     let sent = load::<Sent>(&sent_path)?.flatten().filter(|sent| sent.target == target(prefs));
     let delivered = remote.as_ref().and_then(|doc| sent.filter(|sent| sent.text == digest(&doc.text))
-        .map(|sent| Baseline { tag: doc.tag.clone(), local: sent.local, target: sent.target, saved: Some(now) }));
+        .map(|sent| Baseline { tag: doc.tag.clone(), local: sent.local, target: sent.target, saved: Some(now), sections: sent.sections }));
     let damaged = matches!(state, Some(None)) && delivered.is_none();
     if let Some(base) = &delivered {
         check()?;
@@ -140,6 +144,8 @@ fn exchange(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machi
     }
     let received = delivered.is_some();
     let baseline = delivered.or(state.flatten());
+    let unlisted = baseline.as_ref().is_none_or(|base| !base.sections && base.target == target(prefs));
+    let kept = remote.as_ref().filter(|_| unlisted).map(|doc| sync::keep_new_sections(&local, &doc.text, &prefs.parts).map_err(Issue::Snapshot)).transpose()?;
     let same = remote.as_ref().is_some_and(|doc| sync::same_snapshot(&doc.text, &snapshot));
     let remote_tag = remote.as_ref().and_then(|d| d.tag.clone());
     let direction = match &operation {
@@ -149,6 +155,11 @@ fn exchange(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machi
         Operation::Automatic if same => sync::Direction::Nothing,
         Operation::Automatic => match (&remote, &baseline) {
             (None, _) => sync::Direction::Upload,
+            (Some(doc), Some(base)) if unlisted => {
+                let remote_changed = doc.tag.is_none() || doc.tag != base.tag;
+                let edited = digest(&sync::extract_unlisted(&local, &prefs.parts).map_err(Issue::Snapshot)?) != base.local;
+                sync::decide(edited || !remote_changed || kept.as_ref().is_some_and(|(_, clash)| *clash), remote_changed)
+            }
             (Some(doc), base) => automatic(doc, base.as_ref(), &local_hash, prefs),
         },
         _ => return Err(Issue::Changed),
@@ -159,7 +170,8 @@ fn exchange(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machi
         sync::Direction::Conflict => return Err(Issue::HttpConflict(tag)),
         sync::Direction::Download => {
             applied = true;
-            sync::merge(&local, &remote.ok_or(Issue::Missing)?.text, &prefs.parts).map_err(Issue::Snapshot)?
+            let source = kept.map(|(source, _)| source).or_else(|| remote.map(|doc| doc.text)).ok_or(Issue::Missing)?;
+            sync::merge(&local, &source, &prefs.parts).map_err(Issue::Snapshot)?
         }
         sync::Direction::Upload => {
             if remote.is_some() && tag.is_none() { return Err(Issue::StrongTag); }
@@ -168,7 +180,7 @@ fn exchange(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machi
                 _ => baseline.as_ref().and_then(|b| b.tag.as_deref()).or(tag.as_deref()),
             };
             check()?;
-            save(&sent_path, &Sent { text: digest(&snapshot), local: local_hash.clone(), target: target(prefs) })?;
+            save(&sent_path, &Sent { text: digest(&snapshot), local: local_hash.clone(), target: target(prefs), sections: true })?;
             tag = write(&request, &snapshot, expected)?;
             local.clone()
         }
@@ -177,7 +189,7 @@ fn exchange(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machi
     };
     check()?;
     crate::config_file::with_access(access, |guard| guard.save_sync(path, &local, &merged))?;
-    let state = Baseline { tag, local: fingerprint(&merged)?, target: target(prefs), saved: Some(now) };
+    let state = Baseline { tag, local: fingerprint(&merged)?, target: target(prefs), saved: Some(now), sections: true };
     check()?;
     save(&state_path, &state)?;
     match std::fs::remove_file(&sent_path) {

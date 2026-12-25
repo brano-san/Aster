@@ -80,6 +80,8 @@ struct Baseline {
     remote: Option<u64>,
     #[serde(default)]
     saved: Option<u64>,
+    #[serde(default)]
+    sections: bool,
 }
 
 fn write_baseline(path: &Path, base: &Baseline) -> Result<(), Issue> {
@@ -153,7 +155,7 @@ fn perform(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machin
     };
     let remember_sent = |remote: Option<&str>| {
         if let Some(sent) = delivered(remote)? { write_baseline(&state_path, &Baseline { target, ..sent })?; }
-        let sent = Baseline { target, local: local_fingerprint(&local)?, remote: Some(fingerprint(&snapshot)), saved: Some(now) };
+        let sent = Baseline { target, local: local_fingerprint(&local)?, remote: Some(fingerprint(&snapshot)), saved: Some(now), sections: true };
         write_baseline(&sent_path, &sent)
     };
     let mut merge_into = None;
@@ -162,17 +164,25 @@ fn perform(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machin
         Operation::Automatic => {
             let remote = store.read(primary)?;
             let remote_fingerprint = remote.as_deref().map(fingerprint);
-            let candidate = remote.as_deref().map(|remote| sync::merge(&local, remote, parts).map_err(Issue::Snapshot)).transpose()?;
-            let current = local_fingerprint(&local)?;
-            let differs = candidate.as_deref().map(local_fingerprint).transpose()?.is_none_or(|merged| merged != current);
             let state = read(&state_path)?;
             let baseline = state.as_deref().and_then(|text| matching_baseline(text, preferences, primary, target));
             let sent = delivered(remote.as_deref())?;
+            let base = sent.as_ref().or(baseline.as_ref());
+            let unlisted = base.is_some_and(|base| !base.sections);
+            let kept = remote.as_deref().filter(|_| unlisted).map(|remote| sync::keep_new_sections(&local, remote, parts).map_err(Issue::Snapshot)).transpose()?;
+            let (source, clash) = kept.as_ref().map_or((remote.as_deref(), false), |(source, clash)| (Some(source.as_str()), *clash));
+            let candidate = source.map(|remote| sync::merge(&local, remote, parts).map_err(Issue::Snapshot)).transpose()?;
+            let current = local_fingerprint(&local)?;
+            let differs = candidate.as_deref().map(local_fingerprint).transpose()?.is_none_or(|merged| merged != current);
             let identical = remote.as_deref().is_some_and(|remote| sync::same_snapshot(remote, &snapshot));
             let direction = if identical {
                 Direction::Nothing
-            } else if let Some(base) = sent.as_ref().or(baseline.as_ref()) {
-                sync::decide(current != base.local, differs && remote.is_some() && remote_fingerprint != base.remote)
+            } else if let Some(base) = base {
+                let remote_changed = differs && remote.is_some() && remote_fingerprint != base.remote;
+                let local_changed = if unlisted {
+                    clash || !remote_changed || fingerprint(sync::extract_unlisted(&local, parts).map_err(Issue::Snapshot)?) != base.local
+                } else { current != base.local };
+                sync::decide(local_changed, remote_changed)
             } else if !differs {
                 Direction::Nothing
             } else {
@@ -207,7 +217,10 @@ fn perform(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machin
         }
         Operation::Download(name) => {
             let remote = store.read(&name)?.ok_or(Issue::Missing)?;
-            merge_into = Some(sync::merge(&local, &remote, parts).map_err(Issue::Snapshot)?);
+            let listed = read(&state_path)?.and_then(|text| matching_baseline(&text, preferences, primary, target)).is_some_and(|base| base.sections);
+            let kept = (!listed).then(|| sync::keep_new_sections(&local, &remote, parts)).transpose().map_err(Issue::Snapshot)?;
+            let source = kept.as_ref().map_or(&remote, |(source, _)| source);
+            merge_into = Some(sync::merge(&local, source, parts).map_err(Issue::Snapshot)?);
             if name == primary { current_remote = Some(fingerprint(&remote)); }
             report.saved = Some(now);
         }
@@ -223,7 +236,7 @@ fn perform(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machin
                 if error.kind() == io::ErrorKind::AlreadyExists { Issue::Changed } else { error.into() }
             })?;
             if current_remote.is_some() {
-                let base = Baseline { target, local: local_fingerprint(merged)?, remote: current_remote, saved: Some(saved) };
+                let base = Baseline { target, local: local_fingerprint(merged)?, remote: current_remote, saved: Some(saved), sections: true };
                 write_baseline(&state_path, &base)?;
                 match fs::remove_file(&sent_path) {
                     Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
