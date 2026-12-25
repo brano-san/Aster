@@ -298,3 +298,14 @@ fn capturable_named_keys_round_trip() {
     assert_eq!(chord("Plus").key, Key::Char('='));
     assert_eq!(chord("NumPlus").key, Key::NumPlus);
 }
+
+#[test]
+fn every_action_without_parameters_has_an_identifier_and_a_label() {
+    let source = include_str!("../src/keymap.rs");
+    let variants = source.split_once("pub enum Action {").unwrap().1.split_once("\n}").unwrap().0;
+    let named = source.split_once("const NAMED: ").unwrap().1.split_once("\n];").unwrap().0;
+    let plain: Vec<_> = variants.lines().filter_map(|line| line.trim().strip_suffix(',')).filter(|name| name.chars().all(char::is_alphanumeric)).collect();
+    assert!(plain.len() > 200, "{}", plain.len());
+    let missing: Vec<_> = plain.into_iter().filter(|name| !named.contains(&format!("(Action::{name}, "))).collect();
+    assert!(missing.is_empty(), "{missing:?}");
+}
