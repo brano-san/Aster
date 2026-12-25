@@ -159,33 +159,34 @@ fn fill<T: Clone>(value: &mut Option<T>, fallback: &Option<T>) {
 }
 
 fn inherit_ssh(options: &mut SshOptions, defaults: &SshOptions) {
-    fill(&mut options.proxy, &defaults.proxy);
-    fill(&mut options.auth, &defaults.auth);
-    if options.forwards.is_none() && defaults.forwards.is_some() {
-        options.forwards.clone_from(&defaults.forwards);
-        options.inherit_forwards = defaults.inherit_forwards;
+    let SshOptions { proxy, auth, forwards, inherit_forwards, forward_agent, files_only, remote_session, reuse_session, user, port, identity_files, keepalive_ms, keepalive_count, ready_timeout_ms, skip_banner, term, remember_cwd, x11, algorithms } = defaults;
+    fill(&mut options.proxy, proxy);
+    fill(&mut options.auth, auth);
+    if options.forwards.is_none() && forwards.is_some() {
+        options.forwards.clone_from(forwards);
+        options.inherit_forwards = *inherit_forwards;
     }
-    fill(&mut options.forward_agent, &defaults.forward_agent);
-    fill(&mut options.files_only, &defaults.files_only);
-    fill(&mut options.remote_session, &defaults.remote_session);
-    fill(&mut options.reuse_session, &defaults.reuse_session);
-    fill(&mut options.user, &defaults.user);
-    fill(&mut options.port, &defaults.port);
-    fill(&mut options.identity_files, &defaults.identity_files);
-    fill(&mut options.keepalive_ms, &defaults.keepalive_ms);
-    fill(&mut options.keepalive_count, &defaults.keepalive_count);
-    fill(&mut options.ready_timeout_ms, &defaults.ready_timeout_ms);
-    fill(&mut options.skip_banner, &defaults.skip_banner);
-    fill(&mut options.term, &defaults.term);
-    fill(&mut options.remember_cwd, &defaults.remember_cwd);
-    fill(&mut options.x11, &defaults.x11);
-    if let Some(algorithms) = &defaults.algorithms {
+    fill(&mut options.forward_agent, forward_agent);
+    fill(&mut options.files_only, files_only);
+    fill(&mut options.remote_session, remote_session);
+    fill(&mut options.reuse_session, reuse_session);
+    fill(&mut options.user, user);
+    fill(&mut options.port, port);
+    fill(&mut options.identity_files, identity_files);
+    fill(&mut options.keepalive_ms, keepalive_ms);
+    fill(&mut options.keepalive_count, keepalive_count);
+    fill(&mut options.ready_timeout_ms, ready_timeout_ms);
+    fill(&mut options.skip_banner, skip_banner);
+    fill(&mut options.term, term);
+    fill(&mut options.remember_cwd, remember_cwd);
+    fill(&mut options.x11, x11);
+    if let Some(aster_proto::ssh::AlgorithmOptions { kex, cipher, mac, host_key, compression }) = algorithms {
         let target = options.algorithms.get_or_insert_default();
-        fill(&mut target.kex, &algorithms.kex);
-        fill(&mut target.cipher, &algorithms.cipher);
-        fill(&mut target.mac, &algorithms.mac);
-        fill(&mut target.host_key, &algorithms.host_key);
-        fill(&mut target.compression, &algorithms.compression);
+        fill(&mut target.kex, kex);
+        fill(&mut target.cipher, cipher);
+        fill(&mut target.mac, mac);
+        fill(&mut target.host_key, host_key);
+        fill(&mut target.compression, compression);
     }
 }
 
@@ -294,29 +295,30 @@ impl Profile {
     }
 
     fn inherit(&mut self, defaults: &ProfileDefaults) {
-        fill(&mut self.admin, &defaults.admin);
-        fill(&mut self.shell_integration, &defaults.shell_integration);
-        for (target, fallback) in [(&mut self.ssh, &defaults.ssh), (&mut self.socket, &defaults.socket)] {
+        let ProfileDefaults { logging, env, cwd, scheme, color, keep_tab_title, clear_after_connect, clipboard_write, stream, on_exit, ssh_options, admin, shell_integration, ssh, socket, serial: _ } = defaults;
+        fill(&mut self.admin, admin);
+        fill(&mut self.shell_integration, shell_integration);
+        for (target, fallback) in [(&mut self.ssh, ssh), (&mut self.socket, socket)] {
             if target.as_deref() == Some("") && fallback.is_some() { target.clone_from(fallback); }
         }
-        for (key, value) in &defaults.env {
+        for (key, value) in env {
             self.env.entry(key.clone()).or_insert_with(|| value.clone());
         }
-        fill(&mut self.cwd, &defaults.cwd);
-        fill(&mut self.scheme, &defaults.scheme);
-        fill(&mut self.color, &defaults.color);
-        fill(&mut self.keep_tab_title, &defaults.keep_tab_title);
-        fill(&mut self.clear_after_connect, &defaults.clear_after_connect);
-        fill(&mut self.clipboard_write, &defaults.clipboard_write);
-        self.logging.inherit(&defaults.logging);
-        if let Some(stream) = &defaults.stream {
+        fill(&mut self.cwd, cwd);
+        fill(&mut self.scheme, scheme);
+        fill(&mut self.color, color);
+        fill(&mut self.keep_tab_title, keep_tab_title);
+        fill(&mut self.clear_after_connect, clear_after_connect);
+        fill(&mut self.clipboard_write, clipboard_write);
+        self.logging.inherit(logging);
+        if let Some(stream) = stream {
             self.stream.get_or_insert_default().inherit(stream);
         }
-        if let Some(ssh) = &defaults.ssh_options {
+        if let Some(ssh) = ssh_options {
             inherit_ssh(self.ssh_options.get_or_insert_default(), ssh);
         }
         if self.on_exit == OnExit::Inherit {
-            self.on_exit = defaults.on_exit.unwrap_or(OnExit::Inherit);
+            self.on_exit = on_exit.unwrap_or(OnExit::Inherit);
         }
     }
 
@@ -395,13 +397,14 @@ pub struct Stream {
 
 impl Stream {
     fn inherit(&mut self, defaults: &Self) {
-        fill(&mut self.input, &defaults.input);
-        fill(&mut self.output, &defaults.output);
-        fill(&mut self.newlines_in, &defaults.newlines_in);
-        fill(&mut self.newlines_out, &defaults.newlines_out);
-        fill(&mut self.backspace, &defaults.backspace);
-        fill(&mut self.timestamps, &defaults.timestamps);
-        fill(&mut self.login, &defaults.login);
+        let Self { input, output, newlines_in, newlines_out, backspace, timestamps, login } = defaults;
+        fill(&mut self.input, input);
+        fill(&mut self.output, output);
+        fill(&mut self.newlines_in, newlines_in);
+        fill(&mut self.newlines_out, newlines_out);
+        fill(&mut self.backspace, backspace);
+        fill(&mut self.timestamps, timestamps);
+        fill(&mut self.login, login);
     }
 
     pub fn input_mode(&self) -> InputMode {
