@@ -339,7 +339,7 @@ impl Interfaces {
     fn for_node(node: &Node) -> Self {
         Self {
             component: true,
-            action: node.invokable,
+            action: node_action(node).is_some(),
             text: node.text.is_some(),
             selection: matches!(node.role, Role::TabList | Role::List),
         }
@@ -672,6 +672,22 @@ fn change_events(window: WindowId, old: Option<&Snapshot>, new: Option<&Snapshot
                     data: Payload::Text(node.name.clone()),
                 });
             }
+            let (control, old_control) = (node.control(), before.control());
+            if control.description != old_control.description {
+                events.push(Change {
+                    object: source,
+                    member: "PropertyChange",
+                    detail: "accessible-description",
+                    first: 0,
+                    data: Payload::Text(control.description.clone()),
+                });
+            }
+            if control.disabled != old_control.disabled {
+                events.extend(["enabled", "sensitive"].map(|state| Change::state(source, state, !control.disabled)));
+            }
+            if control.checked != old_control.checked {
+                events.push(Change::state(source, "checked", control.checked == Some(true)));
+            }
             if node.selected != before.selected {
                 events.push(Change::state(source, "selected", node.selected));
                 if let Some(parent) = node.parent {
@@ -808,7 +824,7 @@ type CacheItem = (
     Vec<&'static str>,
     String,
     u32,
-    &'static str,
+    String,
     Vec<u32>,
 );
 
@@ -859,7 +875,7 @@ impl Cache {
             accessible.get_interfaces(),
             accessible.name(),
             accessible.get_role(),
-            "",
+            accessible.description(),
             accessible.get_state(),
         )
     }
@@ -882,8 +898,8 @@ impl Accessible {
     }
 
     #[zbus(property)]
-    fn description(&self) -> &str {
-        ""
+    fn description(&self) -> String {
+        self.0.read(|_, node| node.control().description.clone())
     }
 
     #[zbus(property)]
@@ -974,37 +990,13 @@ impl Accessible {
     }
 
     fn get_state(&self) -> Vec<u32> {
-        let mut bits = 1 << 8 | 1 << 24 | 1 << 25 | 1 << 30;
-        if self.0.object != Object::Application {
-            bits = self.0.read(|snapshot, node| {
-                let mut bits = bits;
-                if node.focusable {
-                    bits |= 1 << 11;
-                }
-                if snapshot.tree.focus == Some(node.id) {
-                    bits |= 1 << 12;
-                }
-                if node.selected {
-                    bits |= 1 << 23;
-                }
-                match node.role {
-                    Role::Window if snapshot.tree.focus.is_some() => bits |= 1 << 1,
-                    Role::Tab | Role::ListItem => bits |= 1 << 22,
-                    Role::Terminal => bits |= 1 << 17,
-                    Role::Edit => bits |= 1 << 7 | 1 << 26,
-                    _ => {}
-                }
-                bits
-            });
-        }
-        let extra = self.0.read(|_, node| {
-            if node.role == Role::Terminal && node.text.is_some() {
-                1 << (38 - 32)
-            } else {
-                0
-            }
-        });
-        vec![if bits == 0 { 1 << 6 } else { bits }, extra]
+        let bits = if self.0.object == Object::Application {
+            SHOWN | ENABLED
+        } else {
+            self.0.read(|snapshot, node| state_bits(node, snapshot.tree.focus))
+        };
+        let bits = if bits == 0 { 1 << 6 } else { bits };
+        vec![bits as u32, (bits >> 32) as u32]
     }
 
     fn get_attributes(&self) -> HashMap<String, String> {
@@ -1038,6 +1030,37 @@ impl Accessible {
     }
 }
 
+const SHOWN: u64 = 1 << 25 | 1 << 30;
+const ENABLED: u64 = 1 << 8 | 1 << 24;
+
+fn state_bits(node: &Node, focus: Option<NodeId>) -> u64 {
+    let control = node.control();
+    let mut bits = SHOWN;
+    for (set, states) in [
+        (!control.disabled, ENABLED),
+        (node.focusable, 1 << 11),
+        (focus == Some(node.id), 1 << 12),
+        (node.selected, 1 << 23),
+        (control.checked.is_some(), 1 << 41),
+        (control.checked == Some(true), 1 << 4),
+    ] {
+        if set { bits |= states; }
+    }
+    bits | match node.role {
+        Role::Window if focus.is_some() => 1 << 1,
+        Role::Tab | Role::ListItem => 1 << 22,
+        Role::Terminal => 1 << 17 | if node.text.is_some() { 1 << 38 } else { 0 },
+        Role::Edit => 1 << 7 | 1 << 26,
+        _ => 0,
+    }
+}
+
+fn node_action(node: &Node) -> Option<(&'static str, Action)> {
+    if node.control().disabled { return None; }
+    if node.control().checked.is_some() { return Some(("toggle", Action::Toggle(node.id))); }
+    node.invokable.then_some(("activate", Action::Invoke(node.id)))
+}
+
 impl Accessible {
     fn role(&self) -> (u32, &'static str) {
         if self.0.object == Object::Application {
@@ -1049,9 +1072,13 @@ impl Accessible {
             Role::Tab => (37, "page tab"),
             Role::Terminal => (60, "terminal"),
             Role::Dialog => (16, "dialog"),
+            Role::Edit if node.control().protected => (40, "password text"),
             Role::Edit => (79, "entry"),
             Role::List => (31, "list"),
             Role::ListItem => (32, "list item"),
+            Role::Button => (43, "push button"),
+            Role::CheckBox => (7, "check box"),
+            Role::MenuItem => (35, "menu item"),
         })
     }
 }
@@ -1134,7 +1161,7 @@ struct Actions(Widget);
 impl Actions {
     #[zbus(property, name = "NActions")]
     fn n_actions(&self) -> i32 {
-        i32::from(self.0.read(|_, node| node.invokable))
+        i32::from(self.0.read(|_, node| node_action(node).is_some()))
     }
 
     fn get_description(&self, _index: i32) -> &str {
@@ -1142,11 +1169,8 @@ impl Actions {
     }
 
     fn get_name(&self, index: i32) -> &str {
-        if index == 0 && self.n_actions() != 0 {
-            "activate"
-        } else {
-            ""
-        }
+        if index != 0 { return ""; }
+        self.0.read(|_, node| node_action(node).map_or("", |(name, _)| name))
     }
 
     fn get_localized_name(&self, index: i32) -> &str {
@@ -1158,17 +1182,14 @@ impl Actions {
     }
 
     fn get_actions(&self) -> Vec<(&str, &str, &str)> {
-        (self.n_actions() != 0)
-            .then_some(("activate", "", ""))
-            .into_iter()
-            .collect()
+        Some(self.get_name(0)).filter(|name| !name.is_empty()).map(|name| (name, "", "")).into_iter().collect()
     }
 
     fn do_action(&self, index: i32) -> bool {
         index == 0
             && self
                 .0
-                .apply(|node| node.invokable.then_some(Action::Invoke(node.id)))
+                .apply(|node| node_action(node).map(|(_, action)| action))
     }
 }
 

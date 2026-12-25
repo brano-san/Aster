@@ -54,7 +54,7 @@ fn scrolling_checks_both_ends_in_scalar_positions() {
 fn child_index_preserves_sibling_order_across_nested_groups() {
     let node = |id, parent| Node {
         id, parent, role: Role::List, name: String::new(), bounds: Rect::new(0., 0., 1., 1.),
-        focusable: false, selected: false, invokable: false, text: None,
+        focusable: false, selected: false, invokable: false, control: None, text: None,
     };
     let tree = Tree {
         nodes: vec![node(ROOT, None), node(4, Some(ROOT)), node(3, Some(4)), node(2, Some(ROOT))],
@@ -124,7 +124,7 @@ fn a_scrolled_line_sends_only_the_lines_that_changed() {
         let value = (first..first + 10_000).map(|line| format!("output line {line}")).collect::<Vec<_>>().join("\n");
         let node = Node {
             id: ROOT, parent: None, role: Role::Terminal, name: String::new(), bounds: Rect::default(),
-            focusable: true, selected: false, invokable: false, text: Some(Text { value, ..Text::default() }.into()),
+            focusable: true, selected: false, invokable: false, control: None, text: Some(Text { value, ..Text::default() }.into()),
         };
         Snapshot { tree: Tree { nodes: vec![node], ..Tree::default() }, origin: None }
     };
@@ -132,4 +132,28 @@ fn a_scrolled_line_sends_only_the_lines_that_changed() {
     let events = change_events(1, Some(&old), Some(&new), &mut None);
     let sent: usize = events.iter().map(|event| match &event.data { Payload::Text(text) => text.len(), _ => 0 }).sum();
     assert!(sent > 0 && sent < 1024, "{sent}");
+}
+
+#[test]
+fn controls_report_states_actions_and_changes() {
+    use aster_core::accessibility::Control;
+    let snapshot = |control: Control| {
+        let root = Node {
+            id: ROOT, parent: None, role: Role::Window, name: String::new(), bounds: Rect::default(),
+            focusable: false, selected: false, invokable: false, control: None, text: None,
+        };
+        let node = Node { id: 2, parent: Some(ROOT), role: Role::CheckBox, focusable: true, control: Some(Box::new(control)), ..root.clone() };
+        Snapshot { tree: Tree { nodes: vec![root, node], ..Tree::default() }, origin: None }
+    };
+    let old = snapshot(Control { checked: Some(false), ..Control::default() });
+    let new = snapshot(Control { checked: Some(true), description: "Details".into(), disabled: true, ..Control::default() });
+    let bit = |snapshot: &Snapshot, bit: u32| state_bits(&snapshot.tree.nodes[1], None) >> bit & 1 == 1;
+    assert_eq!([4, 8, 24, 41].map(|state| bit(&old, state)), [false, true, true, true]);
+    assert_eq!([4, 8, 24, 41].map(|state| bit(&new, state)), [true, false, false, true]);
+    assert_eq!(node_action(&old.tree.nodes[1]), Some(("toggle", Action::Toggle(2))));
+    assert_eq!(node_action(&new.tree.nodes[1]), None);
+    let events = change_events(1, Some(&old), Some(&new), &mut None);
+    assert_eq!(events.iter().map(|event| (event.member, event.detail, event.first)).collect::<Vec<_>>(), [
+        ("PropertyChange", "accessible-description", 0), ("StateChanged", "enabled", 0), ("StateChanged", "sensitive", 0), ("StateChanged", "checked", 1),
+    ]);
 }

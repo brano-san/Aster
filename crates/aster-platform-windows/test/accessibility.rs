@@ -17,6 +17,7 @@ fn native_fragment_exposes_focused_terminal_with_unicode_selection() {
                 focusable: false,
                 selected: false,
                 invokable: false,
+                control: None,
                 text: None,
             },
             Node {
@@ -28,6 +29,7 @@ fn native_fragment_exposes_focused_terminal_with_unicode_selection() {
                 focusable: true,
                 selected: false,
                 invokable: false,
+                control: None,
                 text: Some(Text {
                     value: "a🙂界\nnext".into(),
                     selection: Some((1, 3)),
@@ -87,6 +89,7 @@ fn editable_document(value: String) -> (Arc<State>, ITextProvider) {
         focusable: true,
         selected: false,
         invokable: false,
+        control: None,
         text: Some(Text {
             value,
             ..Text::default()
@@ -184,6 +187,7 @@ fn history_and_search_tree(history: &str) -> Tree {
         focusable: true,
         selected: false,
         invokable: false,
+        control: None,
         text: Some(Text { value: value.into(), ..Text::default() }.into()),
     };
     Tree {
@@ -226,7 +230,7 @@ fn tab_tree(count: usize) -> Tree {
     Tree {
         nodes: (2..2 + count as u64).map(|id| Node {
             id, parent: Some(ROOT), role: Role::Tab, name: format!("Tab {id}"),
-            bounds: Rect::new(0.0, 0.0, 8.0, 8.0), focusable: true, selected: false, invokable: false, text: None,
+            bounds: Rect::new(0.0, 0.0, 8.0, 8.0), focusable: true, selected: false, invokable: false, control: None, text: None,
         }).collect(),
         ..Default::default()
     }
@@ -283,14 +287,14 @@ fn renaming_a_tab_reports_its_first_unsent_name_once() {
     let state = State::new(HWND::default());
     state.update(tab_tree(3));
     state.lock().events.clear();
-    state.lock().renamed.clear();
+    state.lock().changed.clear();
     let id = tab_tree(3).nodes[1].id;
     let original = tab_tree(3).nodes[1].name.clone();
     for (name, wake) in [("build", true), ("test", false)] {
         let mut tree = tab_tree(3);
         tree.nodes[1].name = name.into();
         assert_eq!(state.update(tree), wake);
-        assert_eq!(state.lock().renamed, [(id, original.clone())]);
+        assert_eq!(state.lock().changed.iter().map(|node| (node.id, node.name.clone())).collect::<Vec<_>>(), [(id, original.clone())]);
         assert!(state.lock().events.is_empty());
     }
 }
@@ -395,4 +399,55 @@ fn arrays_preserve_types_values_and_release_partial_providers() {
     assert!(Elements::Providers(&providers).fill(1).is_err());
     drop(providers);
     assert_eq!(Arc::strong_count(&state), 1);
+}
+
+fn control_node(id: NodeId, role: Role, control: aster_core::accessibility::Control) -> Node {
+    Node {
+        id, parent: Some(ROOT), role, name: "Control".into(), bounds: Rect::new(0.0, 0.0, 8.0, 8.0),
+        focusable: true, selected: false, invokable: role == Role::Button, control: Some(Box::new(control)), text: None,
+    }
+}
+
+fn control_state(nodes: Vec<Node>) -> Arc<State> {
+    let state = State::new(HWND(1 as _));
+    let root = state.lock().tree.nodes[0].clone();
+    state.update(Tree { nodes: std::iter::once(root).chain(nodes).collect(), ..Default::default() });
+    state
+}
+
+#[test]
+fn controls_expose_their_state_description_and_protection() {
+    use aster_core::accessibility::Control;
+    let state = control_state(vec![
+        control_node(2, Role::CheckBox, Control { checked: Some(true), description: "Details".into(), ..Default::default() }),
+        control_node(3, Role::Edit, Control { protected: true, ..Default::default() }),
+        control_node(4, Role::Button, Control { disabled: true, ..Default::default() }),
+    ]);
+    let property = |id, property| unsafe { state.element(id).unwrap().GetPropertyValue(property) }.unwrap();
+    let flag = |id, name| bool::try_from(&property(id, name)).unwrap();
+    assert_eq!(i32::try_from(&property(2, UIA_ControlTypePropertyId)).unwrap(), UIA_CheckBoxControlTypeId.0);
+    assert_eq!(BSTR::try_from(&property(2, UIA_FullDescriptionPropertyId)).unwrap(), BSTR::from("Details"));
+    assert!(!flag(2, UIA_IsPasswordPropertyId) && flag(3, UIA_IsPasswordPropertyId));
+    assert!(flag(2, UIA_IsEnabledPropertyId) && !flag(4, UIA_IsEnabledPropertyId));
+    let toggle: IToggleProvider = unsafe { state.element(2).unwrap().GetPatternProvider(UIA_TogglePatternId) }.unwrap().cast().unwrap();
+    assert_eq!(unsafe { toggle.ToggleState() }.unwrap(), ToggleState_On);
+    assert!(unsafe { state.element(4).unwrap().GetPatternProvider(UIA_TogglePatternId) }.is_err());
+    assert_eq!(state.action(Action::Toggle(4)).unwrap_err().code(), invalid_operation().code());
+}
+
+#[test]
+fn a_changed_control_reports_only_the_properties_that_differ() {
+    use aster_core::accessibility::Control;
+    let old = control_node(2, Role::CheckBox, Control { checked: Some(false), description: "Before".into(), ..Default::default() });
+    let new = control_node(2, Role::CheckBox, Control { checked: Some(true), description: "After".into(), disabled: true, ..Default::default() });
+    let ids = |old: &Node, new: &Node| property_changes(old, new).into_iter().map(|change| change.0).collect::<Vec<_>>();
+    assert_eq!(ids(&old, &old), []);
+    assert_eq!(ids(&old, &new), [UIA_FullDescriptionPropertyId, UIA_IsEnabledPropertyId, UIA_ToggleToggleStatePropertyId]);
+    let state = control_state(vec![old]);
+    state.lock().changed.clear();
+    state.lock().events.clear();
+    let mut tree = (*state.lock().tree).clone();
+    tree.nodes[1] = new;
+    assert!(state.update(tree));
+    assert_eq!(state.lock().changed.len(), 1);
 }

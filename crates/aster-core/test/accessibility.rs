@@ -181,19 +181,19 @@ fn menu_items_follow_the_keyboard_and_run_the_clicked_command() {
     app.frame(&mut gfx, false);
     let tree = app.accessibility_tree();
     let geo = app.menu_geometry().unwrap();
-    let items: Vec<_> = tree.nodes.iter().filter(|node| node.role == Role::ListItem).collect();
+    let items: Vec<_> = tree.nodes.iter().filter(|node| node.role == Role::MenuItem).collect();
     assert_eq!(items.len(), geo.rows.len());
     for (item, (i, rect)) in items.iter().zip(&geo.rows) {
         let menu = app.menu.as_ref().unwrap();
         assert_eq!((item.name.as_str(), item.invokable, item.bounds), (menu.entries[*i].shown_label(), menu.enabled(*i), *rect));
     }
     let copy = named(&mut app, "Copy");
-    assert!(!copy.invokable);
+    assert!(!copy.invokable && copy.control().disabled);
     app.on_event(Event::Accessibility(Action::Invoke(copy.id)));
     assert!(app.menu_open());
     crate::support::press(&mut app, Key::Down, Mods::NONE);
     let item = focused(&mut app);
-    assert_eq!((item.role, item.name.as_str(), item.selected), (Role::ListItem, "Paste", true));
+    assert_eq!((item.role, item.name.as_str()), (Role::MenuItem, "Paste"));
     let split = named(&mut app, "Split to the right");
     app.on_event(Event::Accessibility(Action::SelectItem(split.id)));
     assert_eq!(focused(&mut app).id, split.id);
@@ -210,7 +210,8 @@ fn the_close_question_is_answered_through_its_buttons() {
         app.confirm_programs(crate::close::CloseTarget::Pane(pane), vec!["job".into()]);
         crate::support::settle(&mut app);
         let first = focused(&mut app);
-        assert_eq!((first.name.as_str(), first.selected), ("Close", true));
+        assert_eq!((first.role, first.name.as_str()), (Role::Button, "Close"));
+        assert_eq!(app.accessibility_tree().node(first.parent.unwrap()).unwrap().control().description, "job");
         let cancel = named(&mut app, "Cancel");
         app.on_event(Event::Accessibility(Action::Focus(cancel.id)));
         assert_eq!(focused(&mut app).id, cancel.id);
@@ -253,4 +254,166 @@ fn renaming_reports_the_field_with_its_caret_and_selection() {
         let text = focused(&mut app).text.unwrap();
         assert_eq!((text.caret, text.selection), (Some(2), Some((2, 4))));
     }
+}
+
+const SECRET: &str = "пароль hunter2";
+
+fn assert_hidden(app: &mut App, surface: &str) {
+    let tree = app.accessibility_tree();
+    assert!(!format!("{tree:?}").contains(SECRET), "{surface} exposes its secret");
+    let field = tree.focus.and_then(|id| tree.node(id)).unwrap_or_else(|| panic!("{surface} has no focus"));
+    assert!(field.control().protected, "{surface} does not mark its field as protected");
+    assert_eq!(field.text.as_ref().unwrap().value, "•".repeat(SECRET.chars().count()), "{surface}");
+}
+
+#[test]
+fn secrets_never_enter_the_tree() {
+    use crate::vault_settings::{AfterUnlock, DialogKind};
+    let entry = || crate::settings::VaultEntry { kind: aster_vault::SecretKind::Other, key: "sudo:host".into(), label: "sudo:host".into() };
+    let prompts: [(&str, fn(&mut App)); 2] = [("startup", App::prompt_config_unlock), ("access", |app| app.prompt_vault_access(None))];
+    for (name, open) in prompts {
+        let (mut app, _) = surface();
+        open(&mut app);
+        crate::support::settle(&mut app);
+        crate::support::typed(&mut app, SECRET);
+        assert_hidden(&mut app, name);
+        let show = named(&mut app, "Show value");
+        app.on_event(Event::Accessibility(Action::Invoke(show.id)));
+        let dialog = app.vault_prompt.as_ref().unwrap();
+        assert!(dialog.revealed && dialog.display(0) == SECRET);
+        assert_hidden(&mut app, name);
+    }
+    for kind in [
+        DialogKind::Create, DialogKind::Unlock(AfterUnlock::Close), DialogKind::Change, DialogKind::Protect(true), DialogKind::Protect(false), DialogKind::Authorize,
+        DialogKind::SyncToken("https://example.test".into()), DialogKind::Replace(entry()), DialogKind::Rename(entry()), DialogKind::Show(entry()),
+        DialogKind::Export(entry()), DialogKind::Delete(entry()), DialogKind::Import, DialogKind::Erase { encrypted: true },
+    ] {
+        let name = kind.title();
+        let (mut app, mut gfx) = surface();
+        app.config.vault.remember_minutes = 0;
+        app.run(crate::keymap::Action::Settings);
+        app.frame(&mut gfx, false);
+        app.open_vault_dialog(kind);
+        let fields = app.settings.as_ref().unwrap().vault_dialog.as_ref().unwrap().field_count();
+        for i in 0..fields {
+            app.settings.as_mut().unwrap().vault_dialog.as_mut().unwrap().focus = i;
+            if app.settings.as_ref().unwrap().vault_dialog.as_ref().unwrap().masked(i) {
+                crate::support::typed(&mut app, SECRET);
+                assert_hidden(&mut app, name);
+            }
+        }
+        let dialog = app.settings.as_mut().unwrap().vault_dialog.as_mut().unwrap();
+        assert!(dialog.masked(fields - 1), "{name}");
+        dialog.revealed = true;
+        assert_eq!(dialog.display(fields - 1), SECRET);
+        assert_hidden(&mut app, name);
+        app.settings.as_mut().unwrap().vault_dialog.as_mut().unwrap().value = Some(SECRET.into());
+        assert!(!format!("{:?}", app.accessibility_tree()).contains(SECRET), "{name} exposes the stored value");
+    }
+    let (mut app, _) = surface();
+    challenge(&mut app);
+    crate::support::typed(&mut app, SECRET);
+    assert_hidden(&mut app, "authentication");
+}
+
+fn challenge(app: &mut App) -> PaneId {
+    use aster_proto::ssh::{InteractiveChallenge, InteractivePrompt, SshEvent};
+    let pane = app.focused_pane().unwrap();
+    app.ssh_event(pane, SshEvent::Challenge(InteractiveChallenge {
+        id: 5, name: "Sign in".into(), instructions: "Open https://example.test/device first".into(),
+        prompts: vec![InteractivePrompt { label: "Password".into(), echo: false }, InteractivePrompt { label: "Name".into(), echo: true }], remember: Some(0),
+    }));
+    crate::support::settle(app);
+    pane
+}
+
+#[test]
+fn authentication_is_completed_through_its_nodes() {
+    use crate::app::Effect;
+    let (mut app, _) = surface();
+    challenge(&mut app);
+    crate::support::typed(&mut app, "one");
+    let dialog = named(&mut app, "SSH authentication");
+    assert_eq!(dialog.control().description, "Sign in\nOpen\nfirst");
+    let name = named(&mut app, "Name");
+    assert_eq!((name.role, name.control().protected), (Role::Edit, false));
+    app.on_event(Event::Accessibility(Action::Focus(name.id)));
+    crate::support::typed(&mut app, "ann");
+    let field = focused(&mut app);
+    assert_eq!((field.id, field.text.as_ref().unwrap().value.as_str()), (name.id, "ann"));
+    let link = named(&mut app, "https://example.test/device");
+    app.on_event(Event::Accessibility(Action::Invoke(link.id)));
+    assert!(app.take_effects().iter().any(|effect| matches!(effect, Effect::Open(url) if url == "https://example.test/device")));
+    let remember = named(&mut app, "Remember password");
+    assert_eq!((remember.role, remember.control().checked), (Role::CheckBox, Some(false)));
+    app.on_event(Event::Accessibility(Action::Toggle(remember.id)));
+    assert_eq!(named(&mut app, "Remember password").control().checked, Some(true));
+    app.on_event(Event::Accessibility(Action::Focus(remember.id)));
+    assert_eq!(focused(&mut app).id, remember.id);
+    let submit = named(&mut app, "Continue");
+    app.on_event(Event::Accessibility(Action::Invoke(submit.id)));
+    let answer = app.take_effects().into_iter().find_map(|effect| if let Effect::SshInteractive { answer, .. } = effect { Some(answer) } else { None }).unwrap();
+    assert_eq!((answer.answers, answer.remember), (Some(vec!["one".to_owned(), "ann".to_owned()]), true));
+    assert_eq!(named(&mut app, "SSH authentication").control().description, "Waiting for the SSH server…");
+}
+
+#[test]
+fn a_host_key_is_read_and_answered_through_its_nodes() {
+    use aster_proto::ssh::{HostKeyDecision, HostKeyPrompt, SshEvent};
+    let (mut app, _) = surface();
+    let pane = app.focused_pane().unwrap();
+    app.ssh_event(pane, SshEvent::HostKey(HostKeyPrompt {
+        id: 7, host: "me@box".into(), algorithm: "ssh-ed25519".into(), fingerprint: "SHA256:abc".into(), known_hosts: "known_hosts".into(), changed_line: Some(3), other_key: None,
+    }));
+    crate::support::settle(&mut app);
+    let first = focused(&mut app);
+    assert_eq!((first.role, first.name.as_str()), (Role::Button, "Cancel"));
+    let dialog = app.accessibility_tree().node(first.parent.unwrap()).unwrap().clone();
+    assert_eq!(dialog.name, "Host key changed");
+    assert!(["me@box", "SHA256:abc", "line 3"].iter().all(|part| dialog.control().description.contains(part)));
+    let once = named(&mut app, "Connect once");
+    app.on_event(Event::Accessibility(Action::Focus(once.id)));
+    assert_eq!(focused(&mut app).id, once.id);
+    assert!(app.ssh_host_keys.contains_key(&pane));
+    app.on_event(Event::Accessibility(Action::Invoke(once.id)));
+    assert!(app.take_effects().iter().any(|effect| matches!(effect, crate::app::Effect::SshHostKey { answer, .. } if answer.decision == HostKeyDecision::Once)));
+}
+
+#[test]
+fn a_paste_question_describes_only_the_lines_it_shows() {
+    let (mut app, _) = surface();
+    let pane = app.focused_pane().unwrap();
+    let text = (0..400).map(|line| format!("line {line}")).collect::<Vec<_>>().join("\n");
+    app.ask_paste_for(text, crate::paste::PasteReason::Multiline, vec![pane], false);
+    let geo = app.paste_geometry().unwrap();
+    let dialog = app.accessibility_tree().nodes.into_iter().find(|node| node.role == Role::Dialog).unwrap();
+    let lines: Vec<_> = dialog.control().description.lines().collect();
+    let first = usize::from(geo.details.is_some());
+    assert_eq!(lines.len(), first + geo.lines + 1);
+    assert_eq!((lines[first], lines[first + geo.lines - 1]), ("line 0", format!("line {}", geo.lines - 1).as_str()));
+    assert_eq!(*lines.last().unwrap(), format!("and {} more", geo.remaining));
+}
+
+#[test]
+fn vault_actions_and_status_are_reported_and_run() {
+    let (mut app, mut gfx) = surface();
+    app.run(crate::keymap::Action::Settings);
+    app.frame(&mut gfx, false);
+    app.settings.as_mut().unwrap().vault.unlocked = true;
+    app.open_vault_dialog(crate::vault_settings::DialogKind::Manage);
+    let change = named(&mut app, "Change the master passphrase");
+    assert_eq!(change.role, Role::Button);
+    app.on_event(Event::Accessibility(Action::Focus(change.id)));
+    assert_eq!(focused(&mut app).id, change.id);
+    app.on_event(Event::Accessibility(Action::Invoke(change.id)));
+    let field = focused(&mut app);
+    assert_eq!((field.name.as_str(), field.control().protected), ("Current passphrase", true));
+    app.settings.as_mut().unwrap().vault_dialog.as_mut().unwrap().waiting = true;
+    let dialog = focused(&mut app);
+    assert_eq!((dialog.role, dialog.control().description.as_str()), (Role::Dialog, "Please wait…"));
+    let save = named(&mut app, "Save");
+    assert!(save.control().disabled && !save.invokable);
+    let close = named(&mut app, "Close");
+    app.on_event(Event::Accessibility(Action::Invoke(close.id)));
+    assert!(app.settings.as_ref().unwrap().vault_dialog.is_none());
 }

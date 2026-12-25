@@ -313,17 +313,13 @@ impl App {
                 g.dl.round_rect(Rect::new(inner.right() + 4.0 * s, top, 3.0 * s, thumb_h), theme.overlay_border, 1.5 * s);
             }
         }
-        let dropped = self.vault_prompt.is_some() && self.prompt_dropped_text(Owner::Vault);
-        let status = if dialog.waiting { Some(t("Please wait…")) } else if dropped { Some(t("Keys typed too early were ignored. Type again.")) } else { dialog.issue.map(|issue| issue.message()).or_else(|| dialog.kind.note()) };
-        if let Some(status) = status {
+        if let Some(status) = self.vault_dialog_status(dialog) {
             let r = layout.status;
             let y = baseline(g, r, small);
-            let ink = if dropped || dialog.issue.is_some() { Color::rgb(if theme.dark { 0xFF9490 } else { 0xA52320 }) } else { theme.text_dim };
+            let ink = if self.vault_dialog_dropped_text() || dialog.issue.is_some() { Color::rgb(if theme.dark { 0xFF9490 } else { 0xA52320 }) } else { theme.text_dim };
             g.text(r.x, y, status, small, ink, r.w);
         }
-        let end = if dialog.primary().is_none() || dialog.value.is_some() || dialog.waiting && !matches!(dialog.kind, crate::vault_settings::DialogKind::Startup) { t("Close") } else { t("Cancel") };
-        let reveal = (dialog.can_reveal() && !dialog.waiting).then(|| if dialog.revealed { t("Hide value") } else { t("Show value") });
-        for (r, label, primary) in [(layout.cancel, Some(end), false), (layout.primary, dialog.primary(), true), (layout.reveal, reveal, false)] {
+        for (r, label, primary) in [(layout.cancel, Some(dialog.end_label()), false), (layout.primary, dialog.primary(), true), (layout.reveal, dialog.reveal_label(), false)] {
             let Some(label) = label else { continue };
             let enabled = !dialog.waiting || !primary;
             g.dl.round_rect(r, if enabled && r.contains(mx, my) { theme.button_hover } else if primary && enabled { theme.accent.alpha(0x38) } else { theme.surface }, 5.0 * s);

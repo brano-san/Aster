@@ -171,9 +171,26 @@ impl VaultDialog {
         !self.fields.is_empty() && (self.kind.sensitive() || self.ask)
     }
 
+    pub fn masked(&self, i: usize) -> bool {
+        self.kind.sensitive() || self.ask && i == self.fields.len() - 1
+    }
+
+    #[cfg(test)]
+    pub fn field_count(&self) -> usize { self.fields.len() }
+
+    pub fn typed(&self, i: usize) -> usize { self.fields[i].chars().count() }
+
+    pub fn reveal_label(&self) -> Option<&'static str> {
+        (self.can_reveal() && !self.waiting).then(|| if self.revealed { t("Hide value") } else { t("Show value") })
+    }
+
+    pub fn end_label(&self) -> &'static str {
+        if self.primary().is_none() || self.value.is_some() || self.waiting && !matches!(self.kind, DialogKind::Startup) { t("Close") } else { t("Cancel") }
+    }
+
     pub fn display(&self, i: usize) -> String {
-        if (self.kind.sensitive() || self.ask && i == self.fields.len() - 1) && !self.revealed {
-            "•".repeat(self.fields[i].chars().count())
+        if self.masked(i) && !self.revealed {
+            "•".repeat(self.typed(i))
         } else {
             self.fields[i].replace(['\r', '\n'], " ")
         }
@@ -242,6 +259,16 @@ pub(crate) fn vault_layout(area: Rect, scale: f32, dialog: &VaultDialog, unlocke
 }
 
 impl App {
+    pub(crate) fn vault_dialog_status(&self, dialog: &VaultDialog) -> Option<&'static str> {
+        if dialog.waiting { return Some(t("Please wait…")); }
+        if self.vault_dialog_dropped_text() { return Some(t("Keys typed too early were ignored. Type again.")); }
+        dialog.issue.map(|issue| issue.message()).or_else(|| dialog.kind.note())
+    }
+
+    pub(crate) fn vault_dialog_dropped_text(&self) -> bool {
+        self.vault_prompt.is_some() && self.prompt_dropped_text(crate::pointer::Owner::Vault)
+    }
+
     pub fn vault_request_id(&self) -> u64 {
         if let Some(d) = self.vault_prompt.as_ref().filter(|d| matches!(d.kind, DialogKind::Unlock(AfterUnlock::TypeSecret(_)))) { return d.request; }
         self.settings.as_ref().and_then(|page| page.vault_dialog.as_ref()).map_or(self.vault_input_id, |dialog| dialog.request)

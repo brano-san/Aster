@@ -251,8 +251,7 @@ impl App {
                 }
                 Row::Prompt(index) => {
                     let caption = row.w * 0.43;
-                    let label: String = panel.challenge.prompts[*index].label.chars().filter(|c| !c.is_control()).collect();
-                    g.text(row.x, y, &label, ui, theme.text, caption - 6.0 * s);
+                    g.text(row.x, y, &panel.label(*index), ui, theme.text, caption - 6.0 * s);
                     let field = Rect::new(row.x + caption, row.y + 2.0 * s, row.w - caption, row.h - 4.0 * s);
                     g.dl.round_rect(field, theme.surface, 4.0 * s);
                     let active = focused && panel.focus == *index;

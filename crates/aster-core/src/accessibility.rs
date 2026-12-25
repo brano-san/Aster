@@ -22,6 +22,9 @@ pub enum Role {
     Edit,
     List,
     ListItem,
+    Button,
+    CheckBox,
+    MenuItem,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -55,7 +58,18 @@ pub struct Node {
     pub selected: bool,
     pub invokable: bool,
     pub text: Option<Document>,
+    pub control: Option<Box<Control>>,
 }
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Control {
+    pub description: String,
+    pub checked: Option<bool>,
+    pub disabled: bool,
+    pub protected: bool,
+}
+
+static PLAIN: Control = Control { description: String::new(), checked: None, disabled: false, protected: false };
 
 #[derive(Clone, Debug)]
 pub struct Document(std::sync::Arc<Text>);
@@ -89,11 +103,12 @@ pub struct TextLine {
     pub offsets: Vec<f32>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     Focus(NodeId),
     Invoke(NodeId),
     SelectItem(NodeId),
+    Toggle(NodeId),
     SelectText { node: NodeId, start: usize, end: usize },
     RevealText { node: NodeId, offset: usize, top: Option<bool> },
 }
@@ -107,7 +122,21 @@ const SEARCH_INPUT: NodeId = 7;
 
 impl Node {
     fn new(id: NodeId, parent: Option<NodeId>, role: Role, name: impl Into<String>, bounds: Rect) -> Self {
-        Self { id, parent, role, name: name.into(), bounds, focusable: false, selected: false, invokable: false, text: None }
+        Self { id, parent, role, name: name.into(), bounds, focusable: false, selected: false, invokable: false, text: None, control: None }
+    }
+
+    pub fn control(&self) -> &Control { self.control.as_deref().unwrap_or(&PLAIN) }
+
+    fn control_mut(&mut self) -> &mut Control { self.control.get_or_insert_default() }
+
+    fn describe(&mut self, description: String) {
+        if !description.is_empty() { self.control_mut().description = description; }
+    }
+
+    fn disable(&mut self) {
+        self.invokable = false;
+        self.focusable = false;
+        self.control_mut().disabled = true;
     }
 
     fn edit(id: NodeId, parent: NodeId, name: &str, bounds: Rect, value: &str, positions: Option<(usize, usize)>) -> Self {
@@ -116,6 +145,12 @@ impl Node {
         let (anchor, caret) = positions.map_or((end, end), |(anchor, cursor)| (value[..anchor].chars().count(), value[..cursor].chars().count()));
         node.focusable = true;
         node.text = Some(Text { value: value.into(), selection: (anchor != caret).then(|| (anchor.min(caret), anchor.max(caret))), caret: Some(caret), lines: vec![TextLine { start: 0, end, bounds, offsets: Vec::new() }] }.into());
+        node
+    }
+
+    fn secret(id: NodeId, parent: NodeId, name: &str, bounds: Rect, typed: usize) -> Self {
+        let mut node = Self::edit(id, parent, name, bounds, &"•".repeat(typed), None);
+        node.control_mut().protected = true;
         node
     }
 }
@@ -328,7 +363,8 @@ impl App {
                 node.name = format!("{} · {}", node.name, if entry.checked { t("On") } else { t("Off") });
             }
             node.selected = position == overlay.selected;
-            node.invokable = !overlay.items[item].disabled;
+            node.invokable = true;
+            if overlay.items[item].disabled { node.disable(); }
             nodes.push(node);
         }
         Some(PALETTE_INPUT)
@@ -362,7 +398,7 @@ impl App {
 
     pub(crate) fn perform_accessibility(&mut self, action: Action) {
         match action {
-            Action::Invoke(id) | Action::Focus(id) | Action::SelectItem(id) => self.activate_layer_node(id, &action),
+            Action::Invoke(id) | Action::Focus(id) | Action::SelectItem(id) | Action::Toggle(id) => self.activate_layer_node(id, &action),
             Action::SelectText { node, start, end } => self.accessibility_select(node, start, end),
             Action::RevealText { node, offset, top } => self.accessibility_reveal(node, offset, top),
         }
@@ -381,10 +417,14 @@ impl App {
         }
     }
 
-    fn activate_base_node(&mut self, id: NodeId, action: &Action) {
-        if let Some(index) = self.tabs.iter().position(|tab| tab_id(tab.key) == id) {
-            self.activate(index);
-        } else if matches!(action, Action::Focus(_)) && self.accessible_terminal().is_some_and(|pane| terminal_id(pane) == id) {
+    fn activate_tab_node(&mut self, id: NodeId) -> bool {
+        let tab = self.tabs.iter().position(|tab| tab_id(tab.key) == id);
+        if let Some(index) = tab { self.activate(index); }
+        tab.is_some()
+    }
+
+    fn activate_terminal_node(&mut self, id: NodeId, action: &Action) {
+        if matches!(action, Action::Focus(_)) && self.accessible_terminal().is_some_and(|pane| terminal_id(pane) == id) {
             self.close_search();
         }
     }

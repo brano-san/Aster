@@ -59,6 +59,12 @@ impl Panel {
         if self.challenge.prompts[index].echo { value.clone() } else { "•".repeat(value.chars().count()) }
     }
 
+    pub(crate) fn label(&self, index: usize) -> String {
+        self.challenge.prompts[index].label.chars().filter(|c| !c.is_control()).collect()
+    }
+
+    pub(crate) fn typed(&self, index: usize) -> usize { self.values[index].chars().count() }
+
     fn insert(&mut self, text: &str) {
         if !self.pending {
             if let Some(value) = self.values.get_mut(self.focus) {

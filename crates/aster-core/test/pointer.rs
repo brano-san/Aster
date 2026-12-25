@@ -267,9 +267,10 @@ fn focus_role(layer: Owner) -> crate::accessibility::Role {
     use crate::accessibility::Role;
     match layer {
         Owner::Base => Role::Terminal,
-        Owner::Overlay => Role::Edit,
-        Owner::Switcher | Owner::Close | Owner::Paste | Owner::Overview => Role::ListItem,
-        Owner::Menu | Owner::Vault | Owner::PasteEditor | Owner::Forward | Owner::Quick | Owner::Transfers | Owner::Settings
+        Owner::Overlay | Owner::Vault => Role::Edit,
+        Owner::Switcher | Owner::Overview => Role::ListItem,
+        Owner::Close | Owner::Paste => Role::Button,
+        Owner::Menu | Owner::PasteEditor | Owner::Forward | Owner::Quick | Owner::Transfers | Owner::Settings
             | Owner::ProfileChoice | Owner::Choice | Owner::Rewind | Owner::Authentication => Role::Dialog,
     }
 }

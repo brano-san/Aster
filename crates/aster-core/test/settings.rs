@@ -1174,6 +1174,7 @@ fn ssh_profile_password_actions_use_the_secret_store_and_do_not_save_config() {
     typed(&mut a, "example-secret");
     let editor = a.settings.as_ref().unwrap().editor.as_ref().unwrap();
     assert!(!format!("{editor:?}").contains("example-secret"));
+    assert!(!format!("{:?}", a.accessibility_tree()).contains("example-secret"));
     key(&mut a, Key::Enter);
     let effects = a.take_effects();
     assert!(effects.iter().any(|effect| matches!(effect, Effect::SshPassword { destination, options, value: Some(value), .. }

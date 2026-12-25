@@ -64,18 +64,19 @@ impl Accessibility {
     }
 
     pub(super) fn notify(&self) {
-        let (pending, renamed) = {
+        let (pending, changed) = {
             let mut snapshot = self.state.lock();
-            (std::mem::take(&mut snapshot.events), std::mem::take(&mut snapshot.renamed))
+            (std::mem::take(&mut snapshot.events), std::mem::take(&mut snapshot.changed))
         };
-        if (pending.is_empty() && renamed.is_empty()) || !unsafe { UiaClientsAreListening().as_bool() } {
+        if (pending.is_empty() && changed.is_empty()) || !unsafe { UiaClientsAreListening().as_bool() } {
             return;
         }
-        for (id, old) in renamed {
-            let name = self.state.lock().tree.node(id).map(|node| node.name.clone());
-            let Some(name) = name.filter(|name| *name != old) else { continue };
-            if let Ok(element) = self.state.element(id) {
-                let _ = unsafe { UiaRaiseAutomationPropertyChangedEvent(&element, UIA_NamePropertyId, &old.as_str().into(), &name.as_str().into()) };
+        for old in changed {
+            let changes = self.state.lock().tree.node(old.id).map(|node| property_changes(&old, node)).unwrap_or_default();
+            if changes.is_empty() { continue; }
+            let Ok(element) = self.state.element(old.id) else { continue };
+            for (property, before, after) in changes {
+                let _ = unsafe { UiaRaiseAutomationPropertyChangedEvent(&element, property, &before, &after) };
             }
         }
         for (id, event) in pending {
@@ -120,6 +121,22 @@ impl Accessibility {
     }
 }
 
+fn toggle_state(checked: bool) -> ToggleState { if checked { ToggleState_On } else { ToggleState_Off } }
+
+fn property_changes(old: &Node, new: &Node) -> Vec<(UIA_PROPERTY_ID, VARIANT, VARIANT)> {
+    let (before, after) = (old.control(), new.control());
+    let mut changes = Vec::new();
+    if old.name != new.name { changes.push((UIA_NamePropertyId, old.name.as_str().into(), new.name.as_str().into())); }
+    if before.description != after.description {
+        changes.push((UIA_FullDescriptionPropertyId, before.description.as_str().into(), after.description.as_str().into()));
+    }
+    if before.disabled != after.disabled { changes.push((UIA_IsEnabledPropertyId, (!before.disabled).into(), (!after.disabled).into())); }
+    if let (Some(before), Some(after)) = (before.checked, after.checked) {
+        if before != after { changes.push((UIA_ToggleToggleStatePropertyId, toggle_state(before).0.into(), toggle_state(after).0.into())); }
+    }
+    changes
+}
+
 enum Previous<'a> {
     Stable,
     Linear,
@@ -140,7 +157,7 @@ struct Snapshot {
     tree: Arc<Tree>,
     documents: std::collections::HashMap<NodeId, Arc<text::Document>>,
     events: Vec<(NodeId, UIA_EVENT_ID)>,
-    renamed: Vec<(NodeId, String)>,
+    changed: Vec<Node>,
     last_announcement: Option<u64>,
     actions: VecDeque<PendingAction>,
 }
@@ -152,8 +169,8 @@ struct PendingAction {
 
 impl PendingAction {
     fn is_current(&self, tree: &Tree) -> bool {
-        if let (Action::SelectText { node, .. } | Action::RevealText { node, .. }, Some(document)) = (self.action, &self.document) {
-            return node_text(tree, node) == Some(document.value.as_str());
+        if let (Action::SelectText { node, .. } | Action::RevealText { node, .. }, Some(document)) = (&self.action, &self.document) {
+            return node_text(tree, *node) == Some(document.value.as_str());
         }
         true
     }
@@ -181,13 +198,14 @@ impl State {
                     selected: false,
                     invokable: false,
                     text: None,
+                    control: None,
                 }],
                 focus: None,
                 announcement: None,
             }),
             documents: Default::default(),
             events: Vec::new(),
-            renamed: Vec::new(),
+            changed: Vec::new(),
             last_announcement: None,
             actions: VecDeque::new(),
         })))
@@ -206,8 +224,8 @@ impl State {
         if old.as_ref() == &tree {
             return false;
         }
-        let Snapshot { events, renamed, .. } = &mut *snapshot;
-        let wake = events.is_empty() && renamed.is_empty();
+        let Snapshot { events, changed, .. } = &mut *snapshot;
+        let wake = events.is_empty() && changed.is_empty();
         let mut push = |id, event| {
             if !events.contains(&(id, event)) {
                 events.push((id, event));
@@ -231,8 +249,8 @@ impl State {
                 Previous::Linear => old.nodes.iter().find(|old| old.id == node.id),
                 Previous::Indexed(index) => index.get(&node.id).copied(),
             };
-            if let Some(old) = previous.filter(|old| old.name != node.name && !renamed.iter().any(|(id, _)| *id == node.id)) {
-                renamed.push((node.id, old.name.clone()));
+            if let Some(old) = previous.filter(|old| (&old.name, &old.control) != (&node.name, &node.control) && !changed.iter().any(|old| old.id == node.id)) {
+                changed.push(Node { text: None, ..old.clone() });
             }
             if node.selected
                 && is_selection_item(node.role)
@@ -251,7 +269,7 @@ impl State {
                 }
             }
         }
-        let post = wake && !(events.is_empty() && renamed.is_empty());
+        let post = wake && !(events.is_empty() && changed.is_empty());
         snapshot.documents.clear();
         snapshot.tree = Arc::new(tree);
         post
@@ -264,7 +282,7 @@ impl State {
         snapshot.tree = Arc::new(Tree::default());
         snapshot.actions.clear();
         snapshot.events.clear();
-        snapshot.renamed.clear();
+        snapshot.changed.clear();
     }
 
     fn snapshot(&self, id: NodeId) -> Result<(HWND, Arc<Tree>)> {
@@ -300,13 +318,14 @@ impl State {
         let mut snapshot = self.lock();
         let hwnd = snapshot.hwnd.ok_or_else(unavailable)?;
         let id = match pending.action {
-            Action::Focus(id) | Action::Invoke(id) | Action::SelectItem(id) => id,
+            Action::Focus(id) | Action::Invoke(id) | Action::SelectItem(id) | Action::Toggle(id) => id,
             Action::SelectText { node, .. } | Action::RevealText { node, .. } => node,
         };
         let node = snapshot.tree.node(id).ok_or_else(unavailable)?;
         let supported = match pending.action {
             Action::Focus(_) => node.focusable || id == ROOT,
             Action::Invoke(_) => node.invokable,
+            Action::Toggle(_) => node.control().checked.is_some() && !node.control().disabled,
             Action::SelectItem(_) => is_selection_item(node.role),
             Action::SelectText { .. } | Action::RevealText { .. } => node.role == Role::Terminal && node.text.is_some(),
         };
@@ -408,6 +427,9 @@ fn control_type(role: Role) -> UIA_CONTROLTYPE_ID {
         Role::Edit => UIA_EditControlTypeId,
         Role::List => UIA_ListControlTypeId,
         Role::ListItem => UIA_ListItemControlTypeId,
+        Role::Button => UIA_ButtonControlTypeId,
+        Role::CheckBox => UIA_CheckBoxControlTypeId,
+        Role::MenuItem => UIA_MenuItemControlTypeId,
     }
 }
 
@@ -441,9 +463,10 @@ impl ElementHandle {
             UIA_NamePropertyId => node.name.as_str().into(),
             UIA_ControlTypePropertyId => control_type(node.role).0.into(),
             UIA_AutomationIdPropertyId => format!("aster-{}", self.id).as_str().into(),
-            UIA_IsControlElementPropertyId
-            | UIA_IsContentElementPropertyId
-            | UIA_IsEnabledPropertyId => true.into(),
+            UIA_FullDescriptionPropertyId => node.control().description.as_str().into(),
+            UIA_IsControlElementPropertyId | UIA_IsContentElementPropertyId => true.into(),
+            UIA_IsEnabledPropertyId => (!node.control().disabled).into(),
+            UIA_IsPasswordPropertyId => node.control().protected.into(),
             UIA_IsKeyboardFocusablePropertyId => node.focusable.into(),
             UIA_HasKeyboardFocusPropertyId => (tree.focus == Some(self.id)).into(),
             UIA_IsOffscreenPropertyId => unsafe {
@@ -458,6 +481,8 @@ impl ElementHandle {
             UIA_IsSelectionPatternAvailablePropertyId => is_selection_container(node.role).into(),
             UIA_IsSelectionItemPatternAvailablePropertyId => is_selection_item(node.role).into(),
             UIA_SelectionItemIsSelectedPropertyId => node.selected.into(),
+            UIA_IsTogglePatternAvailablePropertyId => node.control().checked.is_some().into(),
+            UIA_ToggleToggleStatePropertyId => node.control().checked.map_or_else(VARIANT::default, |checked| toggle_state(checked).0.into()),
             UIA_IsTextPatternAvailablePropertyId | UIA_IsTextPattern2AvailablePropertyId => {
                 node.text.is_some().into()
             }
@@ -477,6 +502,9 @@ impl ElementHandle {
             }
             UIA_SelectionItemPatternId if is_selection_item(node.role) => {
                 Ok(ISelectionItemProvider::from(SelectionItem(self.clone())).into())
+            }
+            UIA_TogglePatternId if node.control().checked.is_some() => {
+                Ok(IToggleProvider::from(Toggle(self.clone())).into())
             }
             UIA_TextPatternId | UIA_TextPattern2Id if node.text.is_some() => {
                 Ok(ITextProvider2::from(text::Provider(self.clone())).into())
@@ -623,6 +651,20 @@ struct Invoke(ElementHandle);
 impl IInvokeProvider_Impl for Invoke_Impl {
     fn Invoke(&self) -> Result<()> {
         self.0.state.action(Action::Invoke(self.0.id))
+    }
+}
+
+#[implement(IToggleProvider)]
+struct Toggle(ElementHandle);
+
+impl IToggleProvider_Impl for Toggle_Impl {
+    fn Toggle(&self) -> Result<()> {
+        self.0.state.action(Action::Toggle(self.0.id))
+    }
+
+    fn ToggleState(&self) -> Result<ToggleState> {
+        let (_, tree) = self.0.snapshot()?;
+        tree.node(self.0.id).and_then(|node| node.control().checked).map(toggle_state).ok_or_else(unavailable)
     }
 }
 
