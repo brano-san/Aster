@@ -199,10 +199,18 @@ struct Entry {
     executing: Arc<RwLock<()>>,
     wait: Mutex<Option<WaitChild>>,
     stop_reader: AtomicBool,
+    closing: AtomicBool,
     master: Option<std::fs::File>,
     pty: Box<dyn Pty>,
     input: super::input::Queue<Input>,
     state: Mutex<State>,
+}
+
+impl Entry {
+    fn kill(&self) {
+        self.closing.store(true, Ordering::Release);
+        self.pty.kill();
+    }
 }
 
 type Spawn<'a> = dyn Fn(&SpawnRequest, &str) -> Result<Spawned, PlatformError> + 'a;
@@ -344,7 +352,7 @@ impl Host {
         let (input, incoming) = super::input::channel::<Input>(16);
         let master = if raw.is_none() { pty.handover_master() } else { None };
         let executing = Arc::<RwLock<()>>::default();
-        let entry = Arc::new(Entry { resize: Mutex::new(()), executing: executing.clone(), wait: Mutex::new(Some(wait)), stop_reader: AtomicBool::new(false), master,pty, input, state: Mutex::new(State { info, replay: Replay::restore(replay), protected: None, protected_origin: None, attached: HashMap::new(), claimed: false, ended: false, exit: None }) });
+        let entry = Arc::new(Entry { resize: Mutex::new(()), executing: executing.clone(), wait: Mutex::new(Some(wait)), stop_reader: AtomicBool::new(false), closing: AtomicBool::new(false), master,pty, input, state: Mutex::new(State { info, replay: Replay::restore(replay), protected: None, protected_origin: None, attached: HashMap::new(), claimed: false, ended: false, exit: None }) });
         if !entry.pty.login_ready() {
             let session = Arc::downgrade(&entry);
             entry.pty.on_login(Box::new(move || {
@@ -361,7 +369,7 @@ impl Host {
             let _drained = drained;
             let mut buf = vec![0; 64 * 1024];
             while !output.stop_reader.load(Ordering::Acquire) {
-                let _guard = if output.master.is_some() {
+                let guard = if output.master.is_some() {
                     if gating.freezing.load(Ordering::Acquire) { gating.wait_until_thawed(&output.stop_reader); continue; }
                     let lock = gating.transfer.read().unwrap();
                     if output.stop_reader.load(Ordering::Acquire) { break; }
@@ -376,9 +384,17 @@ impl Host {
                     Err(_) => break,
                 }
                 let n = match reader.read(&mut buf) { Ok(0) => break,Ok(n) => n,Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,Err(_) => break };
-                let mut state = output.state.lock().unwrap();
-                if state.ended { break; }
-                state.publish(&buf[..n]);
+                let lagging: Vec<_> = {
+                    let mut state = output.state.lock().unwrap();
+                    if state.ended { break; }
+                    state.publish(&buf[..n]);
+                    state.attached.values().filter_map(crate::host_backlog::Publisher::lag).collect()
+                };
+                drop(guard);
+                for client in lagging {
+                    client.wait(crate::host_backlog::STALLED_STEPS, || output.closing.load(Ordering::Acquire)
+                        || output.stop_reader.load(Ordering::Acquire) || gating.freezing.load(Ordering::Acquire));
+                }
             }
         });
         let host = self.clone();
@@ -386,6 +402,7 @@ impl Host {
         let waiter = start_waiter(Box::new(move || {
             let Some(wait) = ending.wait.lock().unwrap().take() else { return };
             let code = wait();
+            ending.closing.store(true, Ordering::Release);
             if drained_rx.recv_timeout(Duration::from_secs(2)) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
                 host.stop_reader(&ending);
             }
@@ -416,7 +433,7 @@ impl Host {
         if let Err(e) = read.and(waiter).and(writing) {
             self.sessions.lock().unwrap().remove(&id);
             self.stop_reader(&entry);
-            entry.pty.kill();
+            entry.kill();
             if let Some(wait) = entry.wait.lock().unwrap().take() { wait(); }
             return Err(PlatformError::new(-1, e.to_string()));
         }
@@ -452,7 +469,7 @@ impl Host {
                                 if !state.ended && !state.claimed {
                                     state.ended = true;
                                     drop(state);
-                                    entry.pty.kill();
+                                    entry.kill();
                                 }
                                 return Err(error);
                             }
@@ -470,7 +487,7 @@ impl Host {
                             if !state.ended && (kind == KILL || state.attached.is_empty()) {
                                 state.ended = true;
                                 drop(state);
-                                entry.pty.kill();
+                                entry.kill();
                             }
                         }
                         write_frame(&mut *writer, READY, &[])?;
@@ -587,7 +604,7 @@ impl Host {
                     if kind == FORCE_RESIZE { entry.pty.force_resize(cols, rows); }
                     else { entry.pty.resize(cols, rows); }
                 }
-                (KILL, bytes) if bytes == id.to_le_bytes() => entry.pty.kill(),
+                (KILL, bytes) if bytes == id.to_le_bytes() => entry.kill(),
                 (DETACH, bytes) if bytes == id.to_le_bytes() => break,
                 _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected terminal attachment request")),
             }

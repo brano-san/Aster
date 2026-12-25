@@ -1,9 +1,13 @@
 use std::io;
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 pub const LIMIT: usize = 4 * 1024 * 1024;
 const CHUNK: usize = 64 * 1024;
+const PACED: usize = 1024 * 1024;
+const PACE_STEP: Duration = Duration::from_millis(50);
+pub const STALLED_STEPS: u32 = 100;
 
 #[derive(Default)]
 struct State {
@@ -36,10 +40,38 @@ struct Shared {
     control: Arc<Control>,
     state: Mutex<State>,
     ready: Condvar,
+    space: Condvar,
+}
+
+impl Shared {
+    fn close(&self) {
+        self.state.lock().unwrap().closed = true;
+        self.ready.notify_one();
+        self.space.notify_one();
+    }
 }
 
 pub struct Publisher(Arc<Shared>);
 pub struct Subscriber(Arc<Shared>);
+pub struct Lag(Arc<Shared>);
+
+impl Lag {
+    pub fn wait(&self, stalled: u32, cancelled: impl Fn() -> bool) {
+        let mut state = self.0.state.lock().unwrap();
+        let mut idle = 0;
+        while state.bytes > PACED && !state.closed && !cancelled() {
+            let before = state.bytes;
+            let (next, step) = self.0.space.wait_timeout(state, PACE_STEP).unwrap();
+            state = next;
+            if state.bytes < before { idle = 0; } else if step.timed_out() { idle += 1; }
+            if idle == stalled {
+                state.overflow = true;
+                drop(state);
+                return self.0.control.revoke();
+            }
+        }
+    }
+}
 
 pub fn subscribe() -> (Publisher, Subscriber) {
     let queue = Arc::new(Shared::default());
@@ -59,7 +91,7 @@ impl Publisher {
 
     pub fn push(&self, bytes: &Arc<[u8]>) -> bool {
         let mut state = self.0.state.lock().unwrap();
-        if state.closed { return false; }
+        if state.closed || state.overflow { return false; }
         if bytes.is_empty() { return true; }
         if bytes.len() > LIMIT - state.bytes {
             state.overflow = true;
@@ -78,13 +110,14 @@ impl Publisher {
         if notify { self.0.ready.notify_one(); }
         true
     }
+
+    pub fn lag(&self) -> Option<Lag> {
+        (self.0.state.lock().unwrap().bytes > PACED).then(|| Lag(self.0.clone()))
+    }
 }
 
 impl Drop for Publisher {
-    fn drop(&mut self) {
-        self.0.state.lock().unwrap().closed = true;
-        self.0.ready.notify_one();
-    }
+    fn drop(&mut self) { self.0.close(); }
 }
 
 impl Subscriber {
@@ -109,17 +142,20 @@ impl Subscriber {
                     &buffer[..]
                 }
             };
+            let lagged = state.bytes > PACED;
             state.bytes -= bytes.len();
+            let caught_up = lagged && state.bytes <= PACED;
             let large = (state.spill.is_empty() && state.spill.capacity() > CHUNK * 2).then(|| std::mem::take(&mut state.spill));
             drop(state);
             drop(large);
+            if caught_up { self.0.space.notify_one(); }
             write(bytes)?;
         }
     }
 }
 
 impl Drop for Subscriber {
-    fn drop(&mut self) { self.0.state.lock().unwrap().closed = true; }
+    fn drop(&mut self) { self.0.close(); }
 }
 
 #[cfg(test)]

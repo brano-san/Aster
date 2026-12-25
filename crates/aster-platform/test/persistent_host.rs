@@ -56,7 +56,7 @@ fn detached_list_and_attach_recheck_live_ownership() {
     let host = Host::new(1);
     let info = SessionInfo { id: 1, pid: 12, profile_id: None, title: "shell".into(), cwd: String::new(), cols: 80, rows: 24 };
     let (input, _rx) = crate::host::input::channel(1);
-    let entry = Arc::new(Entry { resize: Mutex::new(()), executing: Arc::default(), wait: Mutex::new(None), stop_reader: AtomicBool::new(false), master: None, pty: Box::new(Idle), input, state: Mutex::new(State {
+    let entry = Arc::new(Entry { resize: Mutex::new(()), executing: Arc::default(), wait: Mutex::new(None), stop_reader: AtomicBool::new(false), closing: AtomicBool::new(false), master: None, pty: Box::new(Idle), input, state: Mutex::new(State {
         info: info.clone(), replay: Replay::default(), protected: None, protected_origin: None, attached: HashMap::new(), claimed: false, ended: false, exit: None,
     }) });
     host.sessions.lock().unwrap().insert(1, entry.clone());
@@ -349,7 +349,7 @@ fn overrun_during_replay_revokes_old_commands_before_resume() {
     let info = SessionInfo { id: 1, pid: 4, profile_id: None, title: String::new(), cwd: String::new(), cols: 80, rows: 24 };
     let (events, called) = channel();
     let (input, writes) = crate::host::input::channel(4);
-    let entry = Arc::new(Entry { resize: Mutex::new(()), executing: Arc::default(), wait: Mutex::new(None), stop_reader: AtomicBool::new(false), master: None, pty: Box::new(Child(events)), input,
+    let entry = Arc::new(Entry { resize: Mutex::new(()), executing: Arc::default(), wait: Mutex::new(None), stop_reader: AtomicBool::new(false), closing: AtomicBool::new(false), master: None, pty: Box::new(Child(events)), input,
         state: Mutex::new(State { info, replay: Replay(vec![0; REPLAY_LIMIT].into()), protected: None, protected_origin: None,
             attached: HashMap::new(), claimed: false, ended: false, exit: None }) });
     let (old, mut requests) = io::pipe().unwrap();
@@ -440,7 +440,7 @@ fn only_the_origin_receives_split_private_echo() {
 
 fn host_entry(pty: Box<dyn Pty>, input: crate::host::input::Queue<Input>) -> Arc<Entry> {
     let info = SessionInfo { id: 1, pid: 4, profile_id: None, title: String::new(), cwd: String::new(), cols: 80, rows: 24 };
-    Arc::new(Entry { resize: Mutex::new(()), executing: Arc::default(), wait: Mutex::new(None), stop_reader: AtomicBool::new(false), master: None, pty, input,
+    Arc::new(Entry { resize: Mutex::new(()), executing: Arc::default(), wait: Mutex::new(None), stop_reader: AtomicBool::new(false), closing: AtomicBool::new(false), master: None, pty, input,
         state: Mutex::new(State { info, replay: Replay::default(), protected: None, protected_origin: None,
             attached: HashMap::new(), claimed: false, ended: false, exit: None }) })
 }
@@ -767,4 +767,135 @@ fn handover_waits_for_killed_sessions_to_be_reaped() {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while !host.is_empty() && std::time::Instant::now() < deadline { std::thread::sleep(Duration::from_millis(10)); }
     host.with_handover("test", |bundle, files| { assert!(bundle.sessions.is_empty() && files.is_empty()); Ok(()) }).unwrap();
+}
+
+struct Flood { read: Arc<AtomicU64>, limit: u64, ended: Arc<AtomicBool>, gate: Option<std::sync::mpsc::Receiver<()>> }
+
+impl Read for Flood {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if let Some(gate) = self.gate.take() { let _ = gate.recv(); }
+        let read = self.read.load(Ordering::Acquire);
+        if self.ended.load(Ordering::Acquire) || read == self.limit { return Ok(0); }
+        let n = out.len().min((self.limit - read) as usize);
+        for (offset, byte) in out[..n].iter_mut().enumerate() { *byte = ((read + offset as u64) % 251) as u8; }
+        self.read.fetch_add(n as u64, Ordering::Release);
+        Ok(n)
+    }
+}
+
+struct FloodShell { events: Sender<Vec<u8>>, ended: Arc<AtomicBool>, exit: Sender<()> }
+
+impl Pty for FloodShell {
+    fn resize(&self, cols: u16, rows: u16) { self.events.send(vec![cols as u8, rows as u8]).unwrap(); }
+    fn kill(&self) { self.ended.store(true, Ordering::Release); let _ = self.exit.send(()); }
+    fn pid(&self) -> u32 { 4 }
+    fn handover_master(&self) -> Option<std::fs::File> { Some(std::fs::File::open("Cargo.toml").unwrap()) }
+}
+
+struct FloodInput(Sender<Vec<u8>>);
+
+impl Write for FloodInput {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> { self.0.send(bytes.to_vec()).unwrap(); Ok(bytes.len()) }
+    fn flush(&mut self) -> io::Result<()> { Ok(()) }
+}
+
+struct Flooded {
+    host: Arc<Host>,
+    client: Option<Spawned>,
+    read: Arc<AtomicU64>,
+    ended: Arc<AtomicBool>,
+    exit: Sender<()>,
+    events: std::sync::mpsc::Receiver<Vec<u8>>,
+    server: std::thread::JoinHandle<io::Result<()>>,
+}
+
+fn flooded(limit: u64) -> Flooded {
+    let host = Arc::new(Host::new(12));
+    let (requests, write) = io::pipe().unwrap();
+    let (read, replies) = io::pipe().unwrap();
+    let (count, ended) = (Arc::<AtomicU64>::default(), Arc::<AtomicBool>::default());
+    let (events, seen) = channel();
+    let (exit, exited) = channel();
+    let (go, gate) = channel();
+    let shell = Spawned {
+        pty: Box::new(FloodShell { events: events.clone(), ended: ended.clone(), exit: exit.clone() }),
+        reader: Box::new(Flood { read: count.clone(), limit, ended: ended.clone(), gate: Some(gate) }),
+        writer: Box::new(FloodInput(events)), raw: None, wait: Box::new(move || { let _ = exited.recv(); Some(0) }),
+    };
+    let shell = Mutex::new(Some(shell));
+    let server = host.clone();
+    let server = std::thread::spawn(move || server.serve(Connection::new(Box::new(requests), Box::new(replies), || Ok(())), "token", &|_, _| Ok(shell.lock().unwrap().take().unwrap())));
+    let mut client = Client::connect(Connection::new(Box::new(read), Box::new(write), || Ok(())), "token").unwrap();
+    let id = client.spawn(&SpawnRequest::default(), "flood", "").unwrap();
+    let client = client.attach_fresh(id).unwrap();
+    drop(go);
+    Flooded { host, client: Some(client), read: count, ended, exit, events: seen, server }
+}
+
+fn settled(read: &AtomicU64) -> u64 {
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut last = 0;
+    loop {
+        assert!(Instant::now() < deadline, "output is not paced");
+        std::thread::sleep(Duration::from_millis(120));
+        let now = read.load(Ordering::Acquire);
+        if now != 0 && now == last { return now; }
+        last = now;
+    }
+}
+
+#[test]
+fn steady_output_faster_than_the_client_arrives_complete() {
+    const TOTAL: u64 = 24 * 1024 * 1024;
+    let mut flood = flooded(TOTAL);
+    let mut client = flood.client.take().unwrap();
+    let mut buffer = vec![0; 256 * 1024];
+    let mut received = 0u64;
+    while received < TOTAL {
+        let n = client.reader.read(&mut buffer).unwrap();
+        assert_ne!(n, 0, "the attachment ended after {received} bytes");
+        assert!(buffer[..n].iter().enumerate().all(|(offset, &byte)| byte == ((received + offset as u64) % 251) as u8));
+        received += n as u64;
+        std::thread::sleep(Duration::from_micros(300));
+    }
+    flood.exit.send(()).unwrap();
+    assert_eq!((client.wait)(), Some(0));
+    flood.server.join().unwrap().unwrap();
+}
+
+#[test]
+fn a_paced_shell_still_takes_input_resize_handover_and_detach() {
+    let mut flood = flooded(u64::MAX);
+    let paused = settled(&flood.read);
+    let mut client = flood.client.take().unwrap();
+    client.writer.write_all(b"\x03").unwrap();
+    assert_eq!(flood.events.recv_timeout(Duration::from_secs(1)).unwrap(), b"\x03");
+    client.pty.resize(90, 40);
+    assert_eq!(flood.events.recv_timeout(Duration::from_secs(1)).unwrap(), [90, 40]);
+    let start = Instant::now();
+    assert_eq!(flood.host.with_handover("test", |_, _| panic!()).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    assert!(start.elapsed() < Duration::from_secs(1));
+    let resumed = settled(&flood.read);
+    assert!(resumed < paused + 4 * 1024 * 1024);
+    drop(client);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while flood.read.load(Ordering::Acquire) < resumed + 8 * 1024 * 1024 {
+        assert!(Instant::now() < deadline, "output stays paced after the detach");
+        std::thread::yield_now();
+    }
+    flood.ended.store(true, Ordering::Release);
+    flood.exit.send(()).unwrap();
+    flood.server.join().unwrap().unwrap();
+}
+
+#[test]
+fn killing_a_paced_shell_does_not_wait_for_the_client() {
+    let flood = flooded(u64::MAX);
+    settled(&flood.read);
+    let start = Instant::now();
+    flood.client.as_ref().unwrap().pty.kill();
+    while !flood.host.is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(1), "the killed shell stays registered");
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }

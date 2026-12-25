@@ -76,3 +76,51 @@ fn spill_releases_peak_storage_between_bursts() {
     assert_eq!(total, LIMIT * 2);
     assert!(capacities.iter().all(|&(peak, idle)| peak >= LIMIT - CHUNK && idle <= CHUNK * 2));
 }
+
+fn lagging() -> (Publisher, Subscriber, std::sync::mpsc::Receiver<()>) {
+    let (writer, reader) = subscribe();
+    let (revoked, aborted) = std::sync::mpsc::channel();
+    writer.control(Box::new(move || revoked.send(()).unwrap()));
+    let bytes = Arc::from(vec![7; CHUNK]);
+    while writer.lag().is_none() { assert!(writer.push(&bytes)); }
+    (writer, reader, aborted)
+}
+
+#[test]
+fn a_client_that_stops_reading_is_revoked_after_the_stall_limit() {
+    let (writer, reader, aborted) = lagging();
+    writer.lag().unwrap().wait(3, || false);
+    aborted.try_recv().unwrap();
+    assert!(!writer.push(&Arc::from([1])));
+    drop(writer);
+    assert!(!reader.drain(|_| Ok(())).unwrap());
+}
+
+#[test]
+fn pacing_ends_on_progress_detach_and_cancellation() {
+    let (writer, reader, aborted) = lagging();
+    writer.lag().unwrap().wait(u32::MAX, || true);
+    let lag = writer.lag().unwrap();
+    let waiting = std::thread::spawn(move || lag.wait(u32::MAX, || false));
+    let bytes: Arc<[u8]> = Arc::from(vec![7; CHUNK]);
+    let mut writer = Some(writer);
+    let mut paced = 0;
+    reader.drain(|_| {
+        paced += 1;
+        if paced == 2 {
+            let writer = writer.take().unwrap();
+            while writer.lag().is_none() { assert!(writer.push(&bytes)); }
+            let lag = writer.lag().unwrap();
+            let detached = std::thread::spawn(move || lag.wait(u32::MAX, || false));
+            drop(writer);
+            detached.join().unwrap();
+        }
+        Ok(())
+    }).unwrap();
+    waiting.join().unwrap();
+    let (writer, reader, _aborted) = lagging();
+    let lag = writer.lag().unwrap();
+    drop(reader);
+    lag.wait(u32::MAX, || false);
+    assert!(aborted.try_recv().is_err());
+}
