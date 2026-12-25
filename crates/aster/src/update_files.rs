@@ -151,6 +151,10 @@ impl<'a> Entry<'a> {
     }
 
     fn publish(&mut self, lock: &Installation) -> io::Result<()> {
+        self.publish_with(lock, |staged, live| fs::hard_link(staged, live))
+    }
+
+    fn publish_with(&mut self, lock: &Installation, link: impl FnOnce(&Path, &Path) -> io::Result<()>) -> io::Result<()> {
         self.verify(&self.staged)?;
         if !vacant(&self.live) {
             if !fs::symlink_metadata(&self.live)?.is_file() { return Err(io::Error::other("invalid update destination")); }
@@ -165,7 +169,7 @@ impl<'a> Entry<'a> {
             fs::rename(&self.live, &saved)?;
             self.backup = Some((saved, old));
         }
-        fs::hard_link(&self.staged, &self.live)?;
+        link(&self.staged, &self.live)?;
         self.published = true;
         self.verify(&self.live)
     }

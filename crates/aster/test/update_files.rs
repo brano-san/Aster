@@ -56,6 +56,18 @@ fn changed_publication_keeps_recovery_copy_outside_cleanup_slots() {
 }
 
 #[test]
+fn a_program_replaced_while_it_is_published_is_not_accepted() {
+    let dir = crate::test_dir::TestDir::new("replaced-update");
+    let live = dir.join("a");
+    fs::write(&live, b"before").unwrap();
+    let lock = Installation::begin(&dir, &[]).unwrap();
+    let mut entry = Entry::stage(&lock, live.clone(), b"after").unwrap();
+    assert!(entry.publish_with(&lock, |_, live| fs::write(live, b"other")).is_err());
+    assert!(entry.rollback().is_err());
+    assert_eq!(fs::read(&entry.backup.as_ref().unwrap().0).unwrap(), b"before");
+}
+
+#[test]
 fn shutdown_waits_for_update_publication_or_rollback() {
     for rollback in [false, true] {
         let dir = unique(&std::env::temp_dir(), ".dir").unwrap();

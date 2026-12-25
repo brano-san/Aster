@@ -413,18 +413,66 @@ fn unsigned_manifest_cannot_relabel_an_archive_or_redirect_downloads() {
 
 #[test]
 fn cancel_before_dequeue_survives_worker_start() {
-    #[cfg(windows)]
-    use aster_platform_windows::Windows as TestPlatform;
-    #[cfg(target_os = "linux")]
-    use aster_platform_linux::Linux as TestPlatform;
     let (jobs, rx) = unbounded();
     let (tx, events) = unbounded();
     let mut worker = UpdateWorker::new(jobs, events.clone());
     worker.submit(1, UpdateRequest::Install(release(String::new())));
     worker.submit(1, UpdateRequest::Cancel);
     drop(worker);
-    run::<TestPlatform>(rx, tx, Arc::new(|| {}), Arc::default());
+    run::<crate::Native>(rx, tx, Arc::new(|| {}), Arc::default(), PUBLIC_KEY, running_exe);
     assert!(matches!(events.try_recv(), Ok((Target { owner: 1, .. }, Reply::Ui(UpdateEvent::Failed(e)))) if e == error_cancelled()));
+}
+
+#[test]
+fn closing_the_application_stops_a_download_after_the_current_block() {
+    let t = temp("stopped");
+    let exe = installed(&t.0);
+    let before = contents(&t.0);
+    let (key, public) = keys(7);
+    let bytes = vec![7; CHUNK * 8];
+    let file = std::env::temp_dir().join(format!("aster-update-stopped-{}.zip", std::process::id()));
+    fs::write(&file, &bytes).unwrap();
+    let url = format!("file:///{}", file.to_str().unwrap().trim_start_matches('/'));
+    let signature = ticket(&key, "9.0.0", &url, &sign(&key, &bytes));
+    let (jobs, rx) = unbounded();
+    let (tx, events) = unbounded();
+    let mut worker = UpdateWorker::new(jobs, events.clone());
+    worker.submit(1, UpdateRequest::Install(Release { url, ..release(signature) }));
+    drop(worker);
+    let publication = Arc::new(Publication::default());
+    let closing = publication.clone();
+    run::<crate::Native>(rx, tx, Arc::new(move || { closing.close(); }), publication, &public, || Ok(exe.clone()));
+    fs::remove_file(&file).unwrap();
+    let seen: Vec<_> = events.try_iter().map(|(_, reply)| reply).collect();
+    assert!(matches!(seen.as_slice(), [Reply::Ui(UpdateEvent::Progress { received: 0, .. }), Reply::Ui(UpdateEvent::Failed(e))] if *e == error_cancelled()), "{} replies", seen.len());
+    assert_eq!(contents(&t.0), before);
+}
+
+#[test]
+fn cancel_after_the_download_still_stops_the_installation() {
+    let publication = Publication::default();
+    let cancel = AtomicBool::new(true);
+    assert_eq!(publication.admit(&cancel).err(), Some(error_cancelled()));
+    assert!(publication.active.lock().unwrap().is_none());
+    cancel.store(false, Ordering::Release);
+    assert!(publication.admit(&cancel).is_ok());
+    publication.close();
+    assert_eq!(publication.admit(&cancel).err(), Some(error_cancelled()));
+}
+
+#[test]
+fn an_installation_finished_after_a_newer_request_still_restarts_the_application() {
+    let (jobs, rx) = unbounded();
+    let (tx, events) = unbounded();
+    let mut worker = UpdateWorker::new(jobs, events);
+    for _ in 0..2 { assert!(worker.submit(1, UpdateRequest::Install(release(String::new())))); }
+    let (first, _, _) = rx.recv().unwrap();
+    let (second, _, _) = rx.recv().unwrap();
+    tx.send((first, Reply::Ui(UpdateEvent::Failed("late".into())))).unwrap();
+    tx.send((first, Reply::Restart("current".into(), Arc::new(release(String::new()))))).unwrap();
+    assert!(matches!(worker.receive(), Some((target, Reply::Restart(..))) if target == first));
+    assert!(worker.receive().is_none());
+    assert_eq!(worker.installs[&1].0, second.job);
 }
 
 #[test]

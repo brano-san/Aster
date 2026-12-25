@@ -320,7 +320,7 @@ impl Restart {
 type Job = (Target, UpdateRequest, Arc<AtomicBool>);
 type Response = (Target, Reply);
 
-fn run<P: Platform>(jobs: Receiver<Job>, tx: Sender<Response>, wake: Wake, publication: Arc<Publication>) {
+fn run<P: Platform>(jobs: Receiver<Job>, tx: Sender<Response>, wake: Wake, publication: Arc<Publication>, public_key: &str, exe: impl Fn() -> Result<PathBuf, String>) {
     for (target, job, cancel) in jobs {
         if publication.stopped.load(Ordering::Acquire) { break; }
         let send = |r: Reply| {
@@ -355,12 +355,11 @@ fn run<P: Platform>(jobs: Receiver<Job>, tx: Sender<Response>, wake: Wake, publi
             .map_err(|e| if cancel.load(Ordering::Acquire) { error_cancelled() } else { download_error(e) })
         };
         let mut permit = None;
-        let result = match running_exe() {
+        let result = match exe() {
             Ok(exe) => {
                 let mut elevate = elevated::<P>;
-                install(&release, &exe, PUBLIC_KEY, &mut download, &mut || {
-                    if cancel.load(Ordering::Acquire) { return Err(error_cancelled()); }
-                    permit = Some(publication.begin().ok_or_else(error_cancelled)?);
+                install(&release, &exe, public_key, &mut download, &mut || {
+                    permit = Some(publication.admit(&cancel)?);
                     send(Reply::Ui(UpdateEvent::Installing));
                     Ok(())
                 }, cfg!(windows).then_some(&mut elevate as Elevate)).map(|()| exe)
@@ -427,6 +426,11 @@ impl Publication {
         Some(done)
     }
 
+    fn admit(&self, cancel: &AtomicBool) -> Result<Sender<()>, String> {
+        if cancel.load(Ordering::Acquire) { return Err(error_cancelled()); }
+        self.begin().ok_or_else(error_cancelled)
+    }
+
     pub fn close(&self) -> Option<Receiver<()>> {
         self.stopped.store(true, Ordering::Release);
         self.active.lock().unwrap().take()
@@ -449,7 +453,7 @@ impl UpdateWorker {
     pub fn start<P: Platform>(wake: Wake, publication: Arc<Publication>) -> io::Result<Self> {
         let (jobs, rx) = unbounded();
         let (tx, events) = unbounded();
-        std::thread::Builder::new().name("aster-update".into()).spawn(move || run::<P>(rx, tx, wake, publication))?;
+        std::thread::Builder::new().name("aster-update".into()).spawn(move || run::<P>(rx, tx, wake, publication, PUBLIC_KEY, running_exe))?;
         Ok(Self::new(jobs, events))
     }
 
