@@ -281,3 +281,7 @@ impl App {
         self.write_focused(bytes);
     }
 }
+
+#[cfg(test)]
+#[path = "../../test/keyboard.rs"]
+mod tests;

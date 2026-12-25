@@ -211,3 +211,29 @@ fn a_narrow_toolbar_shrinks_reconnect_before_the_status_text() {
     assert!(wide.buttons[0].w > 100.0);
     crate::i18n::set_language("en");
 }
+
+#[test]
+fn typing_in_the_search_field_keeps_the_pending_reconnect() {
+    use crate::input::{Event, Key, Mods};
+    let (mut a, pane) = ssh_app(OnExit::Reconnect);
+    a.set_pane_pid(pane, 42);
+    a.exited(pane, None);
+    let at = a.panes[&pane].reconnect_at.unwrap();
+    a.run(crate::keymap::Action::Search);
+    a.on_event(Event::Key { key: Key::Char('X'), mods: Mods::NONE, pressed: true });
+    a.on_event(Event::Char('x'));
+    assert_eq!(a.search.as_ref().unwrap().query, "x");
+    assert_eq!(a.panes[&pane].reconnect_at, Some(at));
+}
+
+#[test]
+fn the_port_forward_menu_closes_with_its_session() {
+    use crate::overlay::OverlayKind;
+    let (mut a, pane) = ssh_app(OnExit::Keep);
+    a.set_pane_pid(pane, 42);
+    a.set_ssh_forwards(pane, vec![]);
+    a.open_overlay(OverlayKind::SshPorts(pane));
+    assert!(a.overlay.is_some());
+    a.exited(pane, Some(255));
+    assert!(a.overlay.is_none());
+}
