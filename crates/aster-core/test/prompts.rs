@@ -76,6 +76,11 @@ fn block(a: &mut App, blocker: &str) {
     }
 }
 
+fn pass_composition_pause(a: &mut App) {
+    a.last_frame = Some(a.clock() + Duration::from_millis(50));
+    a.on_event(Event::Timer);
+}
+
 #[test]
 fn blocked_prompts_wait_and_open_once_the_layer_above_is_gone() {
     for source in SOURCES {
@@ -84,7 +89,7 @@ fn blocked_prompts_wait_and_open_once_the_layer_above_is_gone() {
             block(&mut a, blocker);
             arrive(&mut a, source);
             assert!(!shown(&a), "{source} opened over {blocker}");
-            if blocker == "composition" { a.on_event(Event::Preedit(Preedit::default())); } else { press(&mut a, Key::Escape, Mods::NONE); }
+            if blocker == "composition" { a.on_event(Event::Preedit(Preedit::default())); pass_composition_pause(&mut a); } else { press(&mut a, Key::Escape, Mods::NONE); }
             assert!(shown(&a), "{source} was lost behind {blocker}");
         }
     }
@@ -406,4 +411,39 @@ fn a_secret_list_that_opens_after_unlocking_ignores_a_key_on_its_way() {
     settle(&mut a);
     press(&mut a, Key::Escape, Mods::NONE);
     assert!(a.overlay.is_none());
+}
+
+#[test]
+fn a_committed_composition_reaches_the_shell_before_a_waiting_prompt_opens() {
+    for source in ["read", "write", "crash", "sync"] {
+        let mut a = app();
+        block(&mut a, "composition");
+        arrive(&mut a, source);
+        a.take_effects();
+        a.on_event(Event::Preedit(Preedit::default()));
+        crate::support::typed(&mut a, "你好");
+        assert!(!shown(&a), "{source}");
+        let effects = a.take_effects();
+        assert!(effects.iter().any(|e| matches!(e, Effect::Timer(1..=50))), "{source}");
+        let sent: Vec<u8> = effects.into_iter().filter_map(|e| if let Effect::Write { bytes, .. } = e { Some(bytes) } else { None }).flatten().collect();
+        assert_eq!(sent, "你好".as_bytes(), "{source}");
+        pass_composition_pause(&mut a);
+        assert!(shown(&a), "{source}");
+    }
+}
+
+#[test]
+fn a_prompt_that_arrives_right_after_a_composition_waits_for_the_committed_text() {
+    let mut a = app();
+    block(&mut a, "composition");
+    a.on_event(Event::Preedit(Preedit::default()));
+    arrive(&mut a, "write");
+    assert!(!shown(&a));
+    block(&mut a, "composition");
+    pass_composition_pause(&mut a);
+    assert!(!shown(&a));
+    a.on_event(Event::Preedit(Preedit::default()));
+    assert!(!shown(&a));
+    pass_composition_pause(&mut a);
+    assert!(shown(&a));
 }

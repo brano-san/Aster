@@ -1871,6 +1871,7 @@ impl App {
         self.dirty |= self.config_editor.poll(now, &self.wake);
         self.dirty |= self.image_deadline.take_if(|due| now >= *due).is_some();
         self.expire_closed(now);
+        self.expire_committed_text(now);
         if self.document_cache.due.is_some_and(|due| now >= due) { self.document_cache.due = None; self.dirty = true; }
         self.dirty |= self.rewind.is_some();
         self.sync_chord_hint();
@@ -2014,7 +2015,9 @@ impl App {
             Event::DebugFixturePasted(text) => self.load_debug_output(crate::debug_output::Source::Fixture(text)),
             Event::ConfigEditorPasted { request, text } => self.paste_config_editor(request, &text),
             Event::Preedit(p) => {
+                let composing = !self.preedit.is_empty();
                 self.preedit = if !self.top_layer().has_text() || self.vault_prompt.is_some() || self.settings.as_ref().is_some_and(|page| page.editing_passphrase()) { Preedit::default() } else { p };
+                if composing && self.preedit.is_empty() { self.await_committed_text(); }
                 self.dirty = true;
             }
             Event::Focus(f) => {
@@ -2237,6 +2240,7 @@ impl App {
             self.panes.values().any(|p| !p.paste_progress.is_empty()).then(|| now + Duration::from_millis(60)),
             self.chord_hint.deadline(),
             self.setting_tip.due,
+            self.committed_text_deadline(),
         ].into_iter().flatten().min();
         if let Some(due) = next { self.arm_timer(now, due); }
     }

@@ -4,6 +4,7 @@ use crate::pointer::Owner;
 use std::time::{Duration, Instant};
 
 pub(crate) const QUIET: Duration = Duration::from_millis(500);
+const COMMIT_PAUSE: Duration = Duration::from_millis(50);
 
 struct Guard {
     owner: Owner,
@@ -17,12 +18,26 @@ struct Guard {
 pub(crate) struct Prompts {
     waiting: bool,
     direct: bool,
+    composed: Option<Instant>,
     guard: Option<Guard>,
 }
 
 impl App {
     pub(crate) fn can_prompt(&self) -> bool {
-        self.preedit.is_empty() && matches!(self.top_layer(), Owner::Base | Owner::Authentication | Owner::Settings | Owner::Transfers)
+        self.preedit.is_empty() && self.prompt_gate.composed.is_none() && matches!(self.top_layer(), Owner::Base | Owner::Authentication | Owner::Settings | Owner::Transfers)
+    }
+
+    pub(crate) fn await_committed_text(&mut self) {
+        self.prompt_gate.composed = Some(self.clock() + COMMIT_PAUSE);
+        self.schedule_timer();
+    }
+
+    pub(crate) fn committed_text_deadline(&self) -> Option<Instant> {
+        self.prompt_gate.composed
+    }
+
+    pub(crate) fn expire_committed_text(&mut self, now: Instant) {
+        self.prompt_gate.composed.take_if(|due| now >= *due);
     }
 
     pub(crate) fn claim_prompt(&mut self) -> bool {
