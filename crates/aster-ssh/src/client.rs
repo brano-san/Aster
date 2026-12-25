@@ -376,6 +376,7 @@ struct HopKey {
     auth: SshAuth,
     ssh_dir: PathBuf,
     identities: Vec<PathBuf>,
+    identities_only: bool,
     agent: AgentSource,
     verify_host_keys: bool,
     use_agent: bool,
@@ -402,7 +403,7 @@ fn hop_key(dest: &Destination, req: &Request, factory: Option<ProxyFactory>) -> 
         host: dest.host.clone(), port: dest.port, user: dest.user.clone(),
         deferred_command, command: dest.proxy_command_line(), proxy_factory: factory.map(|f| f as usize), ssh_dir: req.ssh_dir.clone(),
         proxy: dest.proxy.clone().filter(|p| !matches!(p, SshProxy::Jump { .. })), auth: dest.auth,
-        identities: dest.identity_files.clone(), agent: AgentSource::new(dest, req), use_agent: req.use_agent, verify_host_keys: req.verify_host_keys,
+        identities: dest.identity_files.clone(), identities_only: dest.identities_only, agent: AgentSource::new(dest, req), use_agent: req.use_agent, verify_host_keys: req.verify_host_keys,
         forward_agent: forwards_agent(dest, req), forwards: dest.forwards.clone(), algorithms: dest.algorithms.clone(),
         keepalive_ms: dest.keepalive_ms, keepalive_count: dest.keepalive_count, ready_timeout_ms: dest.ready_timeout_ms, skip_banner: dest.skip_banner, x11: dest.x11,
     }
@@ -1353,7 +1354,7 @@ async fn authenticate(handle: &mut Handle<Client>, dest: &Destination, req: &Req
     let mut methods: Option<MethodSet> = None;
 
     if (dest.auth == SshAuth::Agent || (dest.auth == SshAuth::Auto && req.use_agent)) && allows(&methods, MethodKind::PublicKey) {
-        if let Some(r) = agent_auth(handle, &user, rsa, &AgentSource::new(dest, req), console).await {
+        if let Some(r) = agent_auth(handle, dest, rsa, &AgentSource::new(dest, req), console).await {
             if note(&r, &mut methods) {
                 return Ok(());
             }
@@ -1577,7 +1578,7 @@ async fn local_agent(source: &AgentSource, _slot: crate::incoming::Slot) -> std:
     }
 }
 
-async fn agent_auth(handle: &mut Handle<Client>, user: &str, rsa: Option<HashAlg>, source: &AgentSource, console: &Shared) -> Option<AuthResult> {
+async fn agent_auth(handle: &mut Handle<Client>, dest: &Destination, rsa: Option<HashAlg>, source: &AgentSource, console: &Shared) -> Option<AuthResult> {
     if source.path.as_deref() == Some("none") {
         return None;
     }
@@ -1585,14 +1586,14 @@ async fn agent_auth(handle: &mut Handle<Client>, user: &str, rsa: Option<HashAlg
     {
         if let Some(path) = source.pipe_name() {
             if let Ok(agent) = AgentClient::connect_named_pipe(path).await {
-                if let Some(r) = try_agent(handle, user, rsa, agent, console).await {
+                if let Some(r) = try_agent(handle, dest, rsa, agent, console).await {
                     return Some(r);
                 }
             }
         }
         if source.pageant() {
             if let Ok(agent) = AgentClient::connect_pageant().await {
-                return try_agent(handle, user, rsa, agent, console).await;
+                return try_agent(handle, dest, rsa, agent, console).await;
             }
         }
         None
@@ -1603,11 +1604,23 @@ async fn agent_auth(handle: &mut Handle<Client>, user: &str, rsa: Option<HashAlg
             Some(p) => AgentClient::connect_uds(p).await.ok()?,
             None => AgentClient::connect_env().await.ok()?,
         };
-        try_agent(handle, user, rsa, agent, console).await
+        try_agent(handle, dest, rsa, agent, console).await
     }
 }
 
-async fn try_agent<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(handle: &mut Handle<Client>, user: &str, rsa: Option<HashAlg>, mut agent: AgentClient<S>, console: &Shared) -> Option<AuthResult> {
+fn public_identity(path: &std::path::Path) -> Option<PublicKey> {
+    let mut beside = path.as_os_str().to_owned();
+    beside.push(".pub");
+    russh::keys::load_public_key(path).or_else(|_| russh::keys::load_public_key(beside)).ok()
+}
+
+fn agent_order(agent: Vec<PublicKey>, files: &[PublicKey], only: bool) -> Vec<PublicKey> {
+    let (mut keys, others): (Vec<_>, Vec<_>) = agent.into_iter().partition(|key| files.iter().any(|file| file.key_data() == key.key_data()));
+    if !only { keys.extend(others); }
+    keys
+}
+
+async fn try_agent<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(handle: &mut Handle<Client>, dest: &Destination, rsa: Option<HashAlg>, mut agent: AgentClient<S>, console: &Shared) -> Option<AuthResult> {
     let identities = match agent.request_identities().await {
         Ok(ids) => ids,
         Err(error) => {
@@ -1616,13 +1629,20 @@ async fn try_agent<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(handle: &
         }
     };
     console.lock().await.note(&format!("Agent identities: {}.", identities.len()));
+    let keys: Vec<_> = identities.into_iter().filter_map(|id| match id { AgentIdentity::PublicKey { key, .. } => Some(key), _ => None }).collect();
+    let paths = dest.identity_files.clone();
+    let files: Vec<_> = crate::file_work::run(move || paths.iter().filter(|path| vault_identity(path).is_none()).filter_map(|path| public_identity(path)).collect()).await.unwrap_or_default();
+    let offered = keys.len();
+    let keys = agent_order(keys, &files, dest.identities_only);
+    if keys.len() < offered {
+        console.lock().await.note(&format!("Skipped {} agent keys: IdentitiesOnly allows only the listed identity files.", offered - keys.len()));
+    }
     let mut last = None;
-    for id in identities {
-        let AgentIdentity::PublicKey { key, .. } = id else { continue };
+    for key in keys {
         let fingerprint = key.fingerprint(HashAlg::Sha256);
         console.lock().await.note(&format!("Trying agent key {fingerprint}."));
         let hash = if key.algorithm().is_rsa() { rsa } else { None };
-        match handle.authenticate_publickey_with(user, key, hash, &mut agent).await {
+        match handle.authenticate_publickey_with(&dest.user, key, hash, &mut agent).await {
             Ok(AuthResult::Success) => return Some(AuthResult::Success),
             Ok(AuthResult::Failure { remaining_methods, partial_success }) => {
                 if partial_success {

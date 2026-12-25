@@ -88,6 +88,12 @@ fn a_comment_after_a_value_is_not_a_part_of_it() {
 }
 
 #[test]
+fn identities_only_is_read_once() {
+    let entries = run("Host a\n  IdentitiesOnly yes\nHost b\nHost *\n  IdentitiesOnly no\n", &[]);
+    assert_eq!((entries[0].identities_only, entries[1].identities_only), (Some(true), Some(false)));
+}
+
+#[test]
 fn time_values_accept_units() {
     for (text, ms) in [("0", Some(0)), ("45", Some(45_000)), ("1m", Some(60_000)), ("1H30m5", Some(5_405_000)), ("2d", Some(172_800_000)), ("1w", Some(604_800_000)), ("none", None), ("m", None), ("5x", None)] {
         assert_eq!(run(&format!("Host a\n  ServerAliveInterval {text}\n"), &[])[0].keepalive_ms, ms, "{text}");

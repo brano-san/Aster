@@ -26,6 +26,7 @@ pub struct HostEntry {
     pub user: Option<String>,
     pub port: Option<u16>,
     pub identity_files: Vec<String>,
+    pub identities_only: Option<bool>,
     pub keepalive_ms: Option<u64>,
     pub keepalive_count: Option<usize>,
     pub ready_timeout_ms: Option<u64>,
@@ -466,6 +467,7 @@ fn apply(entry: &mut HostEntry, key: &str, value: &str, home: &Path) {
                 entry.identity_files.push(expand_home(&token, home).to_string_lossy().into_owned());
             }
         }
+        "identitiesonly" => set_once(&mut entry.identities_only, yes_no(first.as_deref())),
         "forwardagent" => {
             if entry.forward_agent.is_none() {
                 entry.forward_agent = first.map(|t| t.eq_ignore_ascii_case("yes"));

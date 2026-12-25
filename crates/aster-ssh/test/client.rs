@@ -246,6 +246,22 @@ fn a_changed_host_key_offers_the_panel_and_cancel_keeps_the_stored_key() {
 }
 
 #[test]
+fn agent_keys_follow_the_identity_files() {
+    let key = |text: &str| PublicKey::from_openssh(text.trim()).unwrap();
+    let (listed, other) = (key(CLIENT_PUB), key(include_str!("keys/host.pub")));
+    let agent = || vec![other.clone(), listed.clone()];
+    assert_eq!(agent_order(agent(), std::slice::from_ref(&listed), false), [listed.clone(), other.clone()]);
+    assert_eq!(agent_order(agent(), std::slice::from_ref(&listed), true), std::slice::from_ref(&listed));
+    assert_eq!(agent_order(agent(), &[], false), agent());
+    assert!(agent_order(agent(), &[], true).is_empty());
+    let dir = temp_ssh_dir();
+    std::fs::write(dir.join("work"), CLIENT_KEY).unwrap();
+    assert!(public_identity(&dir.join("work")).is_none());
+    std::fs::write(dir.join("work.pub"), CLIENT_PUB).unwrap();
+    for name in ["work", "work.pub"] { assert_eq!(public_identity(&dir.join(name)).unwrap().key_data(), listed.key_data()); }
+}
+
+#[test]
 fn the_host_key_question_outlives_the_ready_timeout() {
     let (port, _server_port) = serve();
     for panel in [true, false] {
