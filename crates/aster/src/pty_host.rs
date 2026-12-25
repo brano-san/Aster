@@ -135,11 +135,16 @@ pub fn kill_detached<P: Platform>(id: u64) {
     }
 }
 
+#[cfg(any(windows, test))]
+fn owns_no_sessions(error: &io::Error) -> bool {
+    is_foreign(error) || matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused)
+}
+
 #[cfg(windows)]
 pub fn close_for_uninstall<P: Platform>() -> io::Result<()> {
     let mut client = match connect::<P>(false) {
         Ok(client) => client,
-        Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => return Ok(()),
+        Err(error) if owns_no_sessions(&error) => return Ok(()),
         Err(error) => return Err(error),
     };
     for session in client.list()? {

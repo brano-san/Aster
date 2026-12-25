@@ -192,3 +192,9 @@ fn the_notice_about_another_folder_is_shown_once() {
     assert!(foreign_notice(&foreign(), &shown).is_some());
     assert!(foreign_notice(&foreign(), &shown).is_none());
 }
+
+#[test]
+fn removing_the_program_leaves_the_host_of_another_copy_alone() {
+    for error in [foreign(), io::ErrorKind::NotFound.into(), io::ErrorKind::ConnectionRefused.into()] { assert!(owns_no_sessions(&error), "{error}"); }
+    for error in [io::Error::other("broken"), io::ErrorKind::PermissionDenied.into()] { assert!(!owns_no_sessions(&error), "{error}"); }
+}
