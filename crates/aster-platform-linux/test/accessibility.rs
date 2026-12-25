@@ -38,8 +38,7 @@ fn text_offsets_count_unicode_scalars_and_follow_wrapped_lines() {
 
 #[test]
 fn text_differences_keep_wide_characters_and_combining_marks_at_scalar_offsets() {
-    let (offset, deleted, inserted) = text_change("a界旧e\u{301}", "a界新しいe\u{301}");
-    assert_eq!((offset, deleted, inserted), (2, "旧", "新しい"));
+    assert_eq!(text_changes("a界旧e\u{301}", "a界新しいe\u{301}"), [(2, "旧", "新しい")]);
 }
 
 #[test]
@@ -92,4 +91,45 @@ fn the_tree_is_wanted_only_while_a_reader_is_on_or_the_status_is_unknown() {
     assert!(demand::wanted(Some(true), Some(false)));
     assert!(demand::wanted(Some(false), Some(true)));
     assert!(demand::wanted(None, None));
+}
+
+fn replay(old: &str, new: &str) -> usize {
+    let mut text: Vec<char> = old.chars().collect();
+    let mut sent = 0;
+    for (offset, deleted, inserted) in text_changes(old, new) {
+        let removed: String = text.splice(offset..offset + deleted.chars().count(), inserted.chars()).collect();
+        assert_eq!(removed, deleted);
+        sent += deleted.len() + inserted.len();
+    }
+    assert_eq!(text.into_iter().collect::<String>(), new);
+    sent
+}
+
+#[test]
+fn text_changes_rebuild_the_new_document_after_scrolling() {
+    let lines = |range: std::ops::Range<usize>| range.map(|line| format!("строка {line}")).collect::<Vec<_>>().join("\n");
+    assert!(replay(&lines(0..100), &lines(1..101)) < 64);
+    assert!(replay(&lines(0..100), &lines(30..130)) < 1200);
+    assert!(replay(&format!("{}\n$ make", lines(0..100)), &format!("{}\nready\n$ ", lines(1..100))) < 64);
+    replay(&lines(0..10), &lines(50..60));
+    replay(&"\n".repeat(50), &format!("a{}", "\n".repeat(50)));
+    replay(&"x\n".repeat(50), "x\nx\ny");
+    replay("", "a\nb\nc\nd");
+    replay("a\nb\nc\nd", "");
+}
+
+#[test]
+fn a_scrolled_line_sends_only_the_lines_that_changed() {
+    let snapshot = |first: usize| {
+        let value = (first..first + 10_000).map(|line| format!("output line {line}")).collect::<Vec<_>>().join("\n");
+        let node = Node {
+            id: ROOT, parent: None, role: Role::Terminal, name: String::new(), bounds: Rect::default(),
+            focusable: true, selected: false, invokable: false, text: Some(Text { value, ..Text::default() }.into()),
+        };
+        Snapshot { tree: Tree { nodes: vec![node], ..Tree::default() }, origin: None }
+    };
+    let (old, new) = (snapshot(0), snapshot(1));
+    let events = change_events(1, Some(&old), Some(&new), &mut None);
+    let sent: usize = events.iter().map(|event| match &event.data { Payload::Text(text) => text.len(), _ => 0 }).sum();
+    assert!(sent > 0 && sent < 1024, "{sent}");
 }

@@ -705,16 +705,17 @@ fn text_events(object: Object, old: Option<&Text>, new: Option<&Text>, events: &
         return;
     };
     if old.value != new.value {
-        let (offset, deleted, inserted) = text_change(&old.value, &new.value);
-        for (detail, text) in [("delete", deleted), ("insert", inserted)] {
-            if !text.is_empty() {
-                events.push(Change {
-                    object,
-                    member: "TextChanged",
-                    detail,
-                    first: index(offset),
-                    data: Payload::Text(text.to_owned()),
-                });
+        for (offset, deleted, inserted) in text_changes(&old.value, &new.value) {
+            for (detail, text) in [("delete", deleted), ("insert", inserted)] {
+                if !text.is_empty() {
+                    events.push(Change {
+                        object,
+                        member: "TextChanged",
+                        detail,
+                        first: index(offset),
+                        data: Payload::Text(text.to_owned()),
+                    });
+                }
             }
         }
     }
@@ -1241,7 +1242,7 @@ impl Selection {
     }
 }
 
-use text::{text_change, AccessibleText};
+use text::{text_changes, AccessibleText};
 
 #[cfg(test)]
 #[path = "../test/accessibility.rs"]

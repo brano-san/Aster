@@ -231,7 +231,30 @@ pub(super) fn text_slice(text: &Indexed, start: i32, end: i32) -> &str {
     &text.value[start..end]
 }
 
-pub(super) fn text_change<'a>(old: &'a str, new: &'a str) -> (usize, &'a str, &'a str) {
+pub(super) type TextChange<'a> = (usize, &'a str, &'a str);
+
+pub(super) fn text_changes<'a>(old: &'a str, new: &'a str) -> Vec<TextChange<'a>> {
+    let size = |(_, deleted, inserted): &TextChange| deleted.len() + inserted.len();
+    let whole = text_change(old, new);
+    if let Some(at) = scrolled_out(old, new) {
+        let rest = text_change(&old[at..], new);
+        if at + size(&rest) < size(&whole) { return vec![(0, &old[..at], ""), rest]; }
+    }
+    vec![whole]
+}
+
+fn scrolled_out(old: &str, new: &str) -> Option<usize> {
+    let head = new.match_indices('\n').nth(2).map_or(new, |(end, _)| &new[..=end]);
+    old.match_indices('\n').map(|(end, _)| end + 1)
+        .filter(|&at| old[at..].starts_with(head))
+        .take(16)
+        .find(|&at| {
+            let same = old[at..].bytes().zip(new.bytes()).take_while(|(left, right)| left == right).count();
+            same * 2 >= old.len() - at
+        })
+}
+
+fn text_change<'a>(old: &'a str, new: &'a str) -> TextChange<'a> {
     let mut prefix_chars = 0;
     let mut prefix_bytes = 0;
     for (left, _) in old
