@@ -531,8 +531,14 @@ fn keypad_center(resolved: &WinitKey) -> FunctionalKey {
     if matches!(resolved, WinitKey::Character(s) if s == "5") { FunctionalKey::Pad5 } else { FunctionalKey::PadBegin }
 }
 
+fn char_of(key: &WinitKey) -> Option<char> {
+    match key {
+        WinitKey::Character(text) => text.chars().next(),
+        _ => None,
+    }
+}
+
 fn key_details(event: &winit::event::KeyEvent, key: Key, mods: Mods, locks: u8) -> aster_core::keyboard_protocol::KeyDetails {
-    let char_of = |key: &WinitKey| match key { WinitKey::Character(s) => s.chars().next(), _ => None };
     let base = position_char(event.physical_key).map(|c| c.to_ascii_lowercase());
     let functional = match event.physical_key {
         PhysicalKey::Code(code) => match code {
@@ -613,12 +619,21 @@ pub(crate) fn control_char(key: Key) -> Option<char> {
     }
 }
 
-pub(crate) fn chars_for(key: Key, m: Mods, text: Option<&str>) -> impl Iterator<Item = Event> + '_ {
-    let ctrl = m.ctrl && !m.alt;
-    let control = if ctrl { control_char(key) } else { None };
-    let text = if ctrl { "" } else { text.unwrap_or_default() };
-    let alt_prefix = m.alt && !m.ctrl;
-    control.into_iter().map(Event::Char).chain(text.chars().map(move |c| if alt_prefix { Event::AltChar(c) } else { Event::Char(c) }))
+fn plain_level(text: &str, plain: Option<char>, shift: bool) -> bool {
+    text.is_empty() || shift && text.is_ascii() || plain.is_some_and(|c| text.chars().flat_map(char::to_lowercase).eq(c.to_lowercase()))
+}
+
+pub(crate) fn chars_for(key: Key, m: Mods, text: Option<&str>, plain: Option<char>) -> impl Iterator<Item = Event> + '_ {
+    let text = text.unwrap_or_default();
+    let ctrl = m.ctrl && (!m.alt || plain_level(text, plain, m.shift));
+    let control = match text {
+        _ if !ctrl => None,
+        "^" => Some('\u{1e}'),
+        "_" => Some('\u{1f}'),
+        _ => control_char(key),
+    };
+    let alt_prefix = m.alt && (ctrl || !m.ctrl);
+    control.into_iter().chain(if ctrl { "" } else { text }.chars()).map(move |c| if alt_prefix { Event::AltChar(c) } else { Event::Char(c) })
 }
 
 fn wheel(delta: MouseScrollDelta, scale: f32) -> Option<Event> {
@@ -1211,7 +1226,7 @@ impl<H: WindowHandler<LinuxWindows>> Loop<H> {
                 if !pressed && matches!(event.logical_key, WinitKey::Named(NamedKey::CapsLock | NamedKey::NumLock)) { self.keyboard_locks.refresh(); }
                 handler.event(w, Event::NativeKey { key, mods: m, pressed, details: key_details(&event, key, m, self.locks) });
                 if pressed && !key.is_modifier() {
-                    for ev in chars_for(key, m, event.text.as_deref()) {
+                    for ev in chars_for(key, m, event.text.as_deref(), char_of(&event.key_without_modifiers)) {
                         handler.event(w, ev);
                     }
                 }

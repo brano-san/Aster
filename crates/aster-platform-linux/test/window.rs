@@ -5,17 +5,34 @@ const ALT: Mods = Mods { ctrl: false, shift: false, alt: true, meta: false };
 
 #[test]
 fn ctrl_letters_become_control_characters_and_alt_text_gets_an_escape() {
-    assert!(chars_for(Key::Char('C'), CTRL, Some("c")).eq([Event::Char('\u{3}')]));
-    assert!(chars_for(Key::Char('['), CTRL, None).eq([Event::Char('\u{1b}')]));
-    assert!(chars_for(Key::Char('1'), CTRL, Some("1")).next().is_none());
-    assert!(chars_for(Key::Char('X'), ALT, Some("x")).eq([Event::AltChar('x')]));
-    assert!(chars_for(Key::Char('A'), Mods::NONE, Some("ф")).eq([Event::Char('ф')]));
+    assert!(chars_for(Key::Char('C'), CTRL, Some("c"), Some('c')).eq([Event::Char('\u{3}')]));
+    assert!(chars_for(Key::Char('['), CTRL, None, None).eq([Event::Char('\u{1b}')]));
+    assert!(chars_for(Key::Char('1'), CTRL, Some("1"), Some('1')).next().is_none());
+    assert!(chars_for(Key::Char('X'), ALT, Some("x"), Some('x')).eq([Event::AltChar('x')]));
+    assert!(chars_for(Key::Char('A'), Mods::NONE, Some("ф"), Some('ф')).eq([Event::Char('ф')]));
     let altgr = Mods { ctrl: true, alt: true, ..Mods::NONE };
-    assert!(chars_for(Key::Char('Q'), altgr, Some("@")).eq([Event::Char('@')]));
-    assert!(chars_for(Key::Char('A'), Mods::NONE, Some("e\u{301}🙂")).eq([Event::Char('e'), Event::Char('\u{301}'), Event::Char('🙂')]));
-    assert!(chars_for(Key::Char('A'), ALT, Some("ab")).eq([Event::AltChar('a'), Event::AltChar('b')]));
-    assert!(chars_for(Key::Char('A'), Mods::NONE, None).next().is_none());
-    assert!(chars_for(Key::Char('A'), Mods::NONE, Some("")).next().is_none());
+    assert!(chars_for(Key::Char('Q'), altgr, Some("@"), Some('q')).eq([Event::Char('@')]));
+    assert!(chars_for(Key::Char('A'), Mods::NONE, Some("e\u{301}🙂"), Some('a')).eq([Event::Char('e'), Event::Char('\u{301}'), Event::Char('🙂')]));
+    assert!(chars_for(Key::Char('A'), ALT, Some("ab"), Some('a')).eq([Event::AltChar('a'), Event::AltChar('b')]));
+    assert!(chars_for(Key::Char('A'), Mods::NONE, None, None).next().is_none());
+    assert!(chars_for(Key::Char('A'), Mods::NONE, Some(""), Some('a')).next().is_none());
+}
+
+#[test]
+fn ctrl_symbols_and_ctrl_alt_letters_become_control_characters() {
+    let shifted = Mods { shift: true, ..CTRL };
+    assert!(chars_for(Key::Char('6'), shifted, Some("^"), Some('6')).eq([Event::Char('\u{1e}')]));
+    assert!(chars_for(Key::Char('-'), shifted, Some("_"), Some('-')).eq([Event::Char('\u{1f}')]));
+    assert!(chars_for(Key::Char('6'), shifted, Some("&"), Some('6')).next().is_none());
+    let both = Mods { alt: true, ..CTRL };
+    assert!(chars_for(Key::Char('K'), both, Some("k"), Some('k')).eq([Event::AltChar('\u{b}')]));
+    assert!(chars_for(Key::Char('R'), both, Some("к"), Some('к')).eq([Event::AltChar('\u{12}')]));
+    assert!(chars_for(Key::Char('1'), both, Some("1"), Some('1')).next().is_none());
+    let all = Mods { shift: true, ..both };
+    assert!(chars_for(Key::Char('K'), all, Some("K"), Some('k')).eq([Event::AltChar('\u{b}')]));
+    assert!(chars_for(Key::Char('1'), all, Some("!"), Some('1')).next().is_none());
+    assert!(chars_for(Key::Char('E'), both, Some("€"), Some('e')).eq([Event::Char('€')]));
+    assert!(chars_for(Key::Char('S'), all, Some("Ś"), Some('s')).eq([Event::Char('Ś')]));
 }
 
 #[test]
@@ -192,7 +209,7 @@ fn character_iterators_have_no_heap_allocations() {
     let counts = allocations(|| {
         for _ in 0..5000 {
             for mods in [Mods::NONE, ALT] {
-                for event in chars_for(key, mods, Some(std::hint::black_box(text))) {
+                for event in chars_for(key, mods, Some(std::hint::black_box(text)), Some('a')) {
                     std::hint::black_box(event);
                     events += 1;
                 }
