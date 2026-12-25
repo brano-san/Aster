@@ -66,3 +66,32 @@ fn forward_form_routes_commands_and_saves_only_when_checked() {
     app.choose_ssh_forward(pane, "7");
     assert!(matches!(app.take_effects().as_slice(), [Effect::SshForward { pane: target, command: Command::StopForward(7) }] if *target == pane));
 }
+
+#[test]
+fn a_saved_forward_reaches_every_launch_of_the_profile() {
+    use crate::config::Config;
+    use crate::profile::Profile;
+    let profile = Profile { id: "custom:ssh".into(), ssh: Some("ann@host".into()), ..Default::default() };
+    let config = Config { profiles: vec![profile.clone()], ..Default::default() };
+    let mut app = App::new(config, Vec::new(), true, None, std::sync::Arc::new(|| {}));
+    app.open_tab(profile.clone());
+    let waiting = app.focused_pane().unwrap();
+    let launch = app.panes[&waiting].pending.clone().unwrap();
+    app.open_tab(profile);
+    let pane = app.focused_pane().unwrap();
+    app.panes.get_mut(&pane).unwrap().retry_launch = Some(Box::new(launch.clone()));
+    app.panes.get_mut(&pane).unwrap().task_launch = Some(Box::new(launch));
+    let mut form = ForwardForm::new(pane);
+    form.kind = ForwardKind::Dynamic;
+    form.fields[1] = TextEditor::new("1080");
+    let (rule, forward) = form.rule().unwrap();
+    app.save_forward(pane, rule.clone(), &forward);
+    let rules = |launch: Option<&crate::app::Launch>| launch.unwrap().ssh_options.as_ref().and_then(|o| o.forwards.clone());
+    let expected = Some(vec![rule]);
+    let p = &app.panes[&waiting];
+    assert_eq!(rules(p.pending.as_ref()), expected);
+    let p = &app.panes[&pane];
+    assert_eq!(rules(p.pending.as_ref()), expected);
+    assert_eq!(rules(p.retry_launch.as_deref()), expected);
+    assert_eq!(rules(p.task_launch.as_deref()), expected);
+}

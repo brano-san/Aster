@@ -165,7 +165,7 @@ impl App {
             };
             copy_rules(pane.source_profile.ssh_options.get_or_insert_default());
             copy_rules(pane.profile.ssh_options.get_or_insert_default());
-            if let Some(launch) = pane.retry_launch.as_mut() {
+            for launch in pane.launches_mut() {
                 copy_rules(launch.ssh_options.get_or_insert_default());
             }
         }
