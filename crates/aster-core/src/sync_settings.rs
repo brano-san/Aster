@@ -216,6 +216,12 @@ impl App {
     }
 
     pub(crate) fn sync_status_text(&self) -> String {
+        let status = self.sync_state_text();
+        if self.config.sync.backend == Backend::Off || !self.config.vault.encrypt_config { return status; }
+        format!("{status} · {}", t("Snapshots are stored without encryption"))
+    }
+
+    fn sync_state_text(&self) -> String {
         if !self.config.sync.ready() { return t("Not set up").into(); }
         let status = match &self.sync_view.status {
             Status::Syncing => t("Syncing…").into(),

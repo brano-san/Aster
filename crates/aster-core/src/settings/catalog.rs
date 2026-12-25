@@ -397,7 +397,7 @@ pub const SETTINGS: &[Setting] = &[
     item(DOCK, "appearance.global-hotkey", "Global hotkey", "Shows and hides the window from anywhere, for example Ctrl-`", Control::Text).details("Show or hide Aster even while another window has focus. Pick a combination that is free system-wide."),
     item(VAULT, "vault.encrypt-config", "Encrypt the entire config", "Ask for the master passphrase when Aster starts", Control::Toggle),
     item(VAULT, "vault.remember-minutes", "Stay unlocked for (minutes)", "Zero asks for the master passphrase each time", Control::Number { min: 0.0, max: 1440.0, step: 1.0 }),
-    item(SYNC, "sync.backend", "Sync backend", "Choose where to store configuration snapshots", Control::Choice(crate::sync_settings::BACKENDS)),
+    item(SYNC, "sync.backend", "Sync backend", "Choose where to store configuration snapshots", Control::Choice(crate::sync_settings::BACKENDS)).details("Snapshots are readable text even when the entire config is encrypted. Only the vault data inside them stays encrypted."),
     item(SYNC, "sync.folder", "Folder path", "Existing folder that will hold the snapshots", Control::Text),
     item(SYNC, "sync.url", "HTTPS URL", "Address of the configuration snapshot", Control::Text),
     item(SYNC, "sync.repository", "Repository URL", "Remote Git repository for the snapshots", Control::Text),

@@ -678,6 +678,8 @@
 "Take remote configuration" = "Применить удалённую конфигурацию"
 "Sync backend" = "Место синхронизации"
 "Choose where to store configuration snapshots" = "Выберите, где хранить снимки конфигурации"
+"Snapshots are readable text even when the entire config is encrypted. Only the vault data inside them stays encrypted." = "Снимки хранятся открытым текстом, даже если вся конфигурация зашифрована. Зашифрованными в них остаются только данные хранилища."
+"Snapshots are stored without encryption" = "Снимки хранятся без шифрования"
 "Git" = "Git"
 "Folder path" = "Путь к папке"
 "Existing folder that will hold the snapshots" = "Существующая папка для снимков конфигурации"

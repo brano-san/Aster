@@ -2979,3 +2979,20 @@ fn a_refused_default_hotkey_is_named_only_on_the_settings_page() {
     a.global_hotkey_refused(&key);
     assert!(a.settings.as_ref().unwrap().notice.as_ref().unwrap().contains(&key));
 }
+
+#[test]
+fn sync_status_says_that_snapshots_of_an_encrypted_config_are_not_encrypted() {
+    use crate::sync::Backend;
+    let mut a = app();
+    let note = t("Snapshots are stored without encryption");
+    for encrypted in [false, true] {
+        for backend in [Backend::Off, Backend::Folder, Backend::Git, Backend::Https] {
+            a.config.vault.encrypt_config = encrypted;
+            a.config.sync.backend = backend;
+            for folder in ["", "C:/sync"] {
+                a.config.sync.folder = folder.into();
+                assert_eq!(a.sync_status_text().contains(note), encrypted && backend != Backend::Off, "{encrypted} {backend:?} {folder}");
+            }
+        }
+    }
+}
