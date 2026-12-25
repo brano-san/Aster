@@ -101,7 +101,7 @@ impl App {
     }
 
     pub fn env_target(&self, pane: PaneId, generation: u64) -> bool {
-        self.panes.get(&pane).is_some_and(|p| p.generation == generation && !p.profile.viewer && !p.disconnected && p.exited.is_none() && {
+        self.panes.get(&pane).is_some_and(|p| p.generation == generation && !p.profile.viewer && p.is_live() && {
             let vt = p.terminal.lock();
             !vt.shell_integrated() || vt.at_shell_prompt()
         })

@@ -50,7 +50,14 @@ impl App {
         p.title = None;
         p.queued.clear();
         p.queued_inputs.clear();
+        p.waiting_for_port = true;
         self.dirty = true;
+        let tab_key = self.all_tabs().find(|tab| tab.root.contains(pane)).map(|tab| tab.key);
+        if let Some(key) = tab_key { self.notify_session_exit(key); }
+    }
+
+    pub fn serial_reconnecting(&mut self, pane: PaneId) {
+        if let Some(p) = self.panes.get_mut(&pane) { p.waiting_for_port = false; }
     }
 
     pub(crate) fn restart_session(&mut self, pane: PaneId) {
@@ -143,6 +150,7 @@ impl App {
         p.command_started = None;
         p.ssh_connecting = false;
         p.files_only = false;
+        p.waiting_for_port = false;
         p.folder.reset();
         p.pid = None;
     }

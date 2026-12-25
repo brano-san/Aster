@@ -85,7 +85,7 @@ impl App {
     pub(crate) fn nested_chip(&self, id: PaneId, grid: Rect, row: f32, scale: f32) -> Option<[Rect; 2]> {
         let pane = self.panes.get(&id)?;
         let offer = pane.status.nested.as_ref().filter(|o| o.ready)?;
-        if self.rewind.is_some() || pane.exited.is_some() || pane.disconnected || self.cli_send_policy(id, false).is_none() { return None; }
+        if self.rewind.is_some() || !pane.is_live() || self.cli_send_policy(id, false).is_none() { return None; }
         let vt = pane.terminal.lock();
         if !offer.active(&vt, &self.config.terminal, pane.generation) || vt.display_offset() != 0 || vt.mode().contains(TermMode::ALT_SCREEN) { return None; }
         let gap = 4.0 * scale;

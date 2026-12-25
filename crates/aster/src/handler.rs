@@ -1506,6 +1506,7 @@ impl<P: Platform> Handler<P> {
                 use crate::serial::KeysAction;
                 match self.serials.get(&(id, pane)).map(|s| s.keys(&bytes)) {
                     Some(KeysAction::Reconnect) => {
+                        if let Some(state) = self.windows.get_mut(&id) { state.app.serial_reconnecting(pane); }
                         if let Some(terminal) = self.windows.get(&id).and_then(|s| s.app.terminal(pane)).cloned() {
                             self.start_serial(id, pane, terminal);
                         }

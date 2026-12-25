@@ -61,7 +61,7 @@ impl App {
             return self.command_output_notice(t("This command is no longer in the buffer"));
         };
         if action == Action::RunCommandAgain {
-            if !vt.at_shell_prompt() || vt.private_input() || state.exited.is_some() || state.disconnected {
+            if !vt.at_shell_prompt() || vt.private_input() || !state.is_live() {
                 return self.command_output_notice(t("Wait for a shell prompt to run the command again"));
             }
             drop(vt);

@@ -26,7 +26,7 @@ impl App {
         self.offers.values().any(|(state, _)| *state == crate::app::PaneTransfer::Running)
             || self.transfers.iter().rev().any(|transfer| matches!(transfer.state, crate::files::TransferState::Running))
             || self.config.power.keep_awake_commands && self.panes.values().any(|pane| {
-                pane.command_started.is_some() && pane.exited.is_none() && !pane.disconnected && pane.terminal.lock().shell_command_running()
+                pane.command_started.is_some() && pane.is_live() && pane.terminal.lock().shell_command_running()
             })
     }
 

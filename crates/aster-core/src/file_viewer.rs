@@ -322,7 +322,7 @@ impl App {
     pub(crate) fn bind_restored_file_connections(&mut self) {
         for target in std::mem::take(&mut self.restored_file_connections) {
             let Some(SavedFile::Remote { profile, host, path, .. }) = self.saved_files.get(&target) else { continue };
-            let peer = self.panes.iter().find(|(_, p)| !p.profile.viewer && !p.profile.private && !p.disconnected && p.exited.is_none()
+            let peer = self.panes.iter().find(|(_, p)| !p.profile.viewer && !p.profile.private && p.is_live()
                 && &p.source_profile.id == profile && p.profile.ssh.as_ref() == Some(host));
             let Some((&source, peer)) = peer else { continue };
             let pending = peer.pending.is_some();
@@ -370,7 +370,7 @@ impl App {
     }
 
     fn block_target(&self, origin: Option<PaneId>) -> Option<PaneId> {
-        let live = |id: &PaneId| self.panes.get(id).is_some_and(|p| !p.profile.viewer && !p.disconnected && p.exited.is_none())
+        let live = |id: &PaneId| self.panes.get(id).is_some_and(|p| !p.profile.viewer && p.is_live())
             && self.tabs.iter().any(|t| t.root.contains(*id));
         origin.filter(live).or_else(|| {
             let rank = self.mru.ranks();
@@ -388,7 +388,7 @@ impl App {
 
     pub(crate) fn block_target_ready(&mut self, id: PaneId, generation: u64) -> bool {
         let ready = self.panes.get(&id).is_some_and(|p| {
-            if p.generation != generation || p.exited.is_some() || p.disconnected { return false; }
+            if p.generation != generation || !p.is_live() { return false; }
             let vt = p.terminal.lock();
             !vt.mode().contains(aster_vt::TermMode::ALT_SCREEN) && !vt.shell_command_running()
         }) && self.cli_send_policy(id, false).is_some();

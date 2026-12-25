@@ -62,7 +62,7 @@ impl App {
 
     pub(crate) fn recipient(&self, pane: PaneId) -> Option<Recipient> {
         let p = self.panes.get(&pane)?;
-        if p.exited.is_some() || p.disconnected { return None; }
+        if !p.is_live() { return None; }
         let mode = p.terminal.lock().mode();
         Some(Recipient {
             pane, generation: p.generation, input: p.profile.stream.as_ref().map_or_else(InputMode::default, |s| s.input_mode()),

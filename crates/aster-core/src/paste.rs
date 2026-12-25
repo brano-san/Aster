@@ -205,7 +205,7 @@ impl App {
             || self.ssh_auth_active() || self.offered_pane().is_some() { return None; }
         let pane = self.focused_pane()?;
         let p = self.panes.get(&pane)?;
-        (!p.read_only && !p.profile.viewer && p.exited.is_none() && !p.disconnected && !p.files_only
+        (!p.read_only && !p.profile.viewer && p.is_live() && !p.files_only
             && (p.profile.ssh.is_none() || self.can_browse(pane))).then_some((pane, p.generation))
     }
 
@@ -223,7 +223,7 @@ impl App {
 
     pub(crate) fn insert_image_path(&mut self, pane: crate::panes::PaneId, session: u64, path: &str) {
         if self.input_blocked(pane) { return; }
-        let Some(p) = self.panes.get(&pane).filter(|p| p.generation == session && p.exited.is_none() && !p.disconnected) else { return };
+        let Some(p) = self.panes.get(&pane).filter(|p| p.generation == session && p.is_live()) else { return };
         let text = crate::app::dropped_text(&p.profile, &[path.to_owned()]);
         self.send_paste(pane, &text, 0, 0);
         self.toast(tf("Image saved to {path}", &[("path", path)]), crate::app::TOAST);

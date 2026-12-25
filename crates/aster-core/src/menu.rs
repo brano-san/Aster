@@ -321,8 +321,10 @@ impl App {
             entries.extend([
                 Entry::Separator,
                 item("Change the serial port speed", Action::SerialSpeed, true),
-                item("Send a break on the serial line", Action::SerialBreak, true),
             ]);
+        }
+        if self.live_serial_pane().is_some() {
+            entries.push(item("Send a break on the serial line", Action::SerialBreak, true));
         }
         self.append_extension_menu(&mut entries, aster_ext::Menu::Terminal);
         entries

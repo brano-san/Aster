@@ -5137,3 +5137,68 @@ fn duplicating_a_file_viewer_opens_nothing() {
         assert_eq!(enabled, Some(false), "{action:?}");
     }
 }
+
+fn waiting_for_port() -> (App, Gfx<Mono>, PaneId, PaneId) {
+    let (mut a, mut gfx) = app();
+    a.open_default_tab();
+    let shell = a.focused_pane().unwrap();
+    a.split_with(crate::panes::Side::Right, serial_profile("device:115200,8N1"));
+    let port = a.focused_pane().unwrap();
+    a.frame(&mut gfx, false);
+    a.prepare_serial_retry(port);
+    a.take_effects();
+    (a, gfx, shell, port)
+}
+
+#[test]
+fn a_port_waiting_to_reconnect_is_not_a_live_session() {
+    let (mut a, _gfx, shell, port) = waiting_for_port();
+    a.run(Action::BroadcastToTab);
+    assert_eq!(a.broadcast_targets(), [shell]);
+    assert!(!a.broadcast_hint(port));
+    assert!(!a.cli_writable(port));
+    assert!(a.recipient(port).is_none());
+    assert!(!a.env_target(port, a.panes[&port].generation));
+    assert!(a.image_paste_target().is_none());
+    a.run(Action::SerialBreak);
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::SerialControl { .. })));
+    assert!(!a.command_picks().iter().any(|pick| pick.value == "serial-break"));
+    assert!(a.command_picks().iter().any(|pick| pick.value == "serial-speed"));
+}
+
+#[test]
+fn broadcast_reaches_a_waiting_port_only_from_its_own_pane() {
+    let (mut a, _gfx, shell, port) = waiting_for_port();
+    a.run(Action::BroadcastToTab);
+    a.write_focused(b"\r".to_vec());
+    assert_eq!(writes(&a.take_effects()), [b"\r", b"\r"]);
+    a.focus_pane(shell);
+    a.take_effects();
+    a.write_focused(b"\x1b".to_vec());
+    assert_eq!(writes(&a.take_effects()), [b"\x1b"]);
+    assert!(a.panes.contains_key(&port));
+}
+
+#[test]
+fn a_lost_port_reports_the_end_of_its_session() {
+    let (mut a, mut gfx) = app();
+    a.config.notifications.command_finished = true;
+    a.open_tab(serial_profile("device:115200,8N1"));
+    a.frame(&mut gfx, false);
+    let port = a.focused_pane().unwrap();
+    a.take_effects();
+    a.prepare_serial_retry(port);
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::Notify(n) if n.title == "Process finished")));
+}
+
+#[test]
+fn a_reconnecting_port_is_live_again() {
+    let (mut a, _gfx, shell, port) = waiting_for_port();
+    a.serial_reconnecting(port);
+    a.run(Action::BroadcastToTab);
+    assert_eq!(a.broadcast_targets(), [shell, port]);
+    assert!(a.cli_writable(port));
+    a.prepare_serial_retry(port);
+    a.exited(port, Some(1));
+    assert!(!a.panes[&port].waiting_for_port);
+}

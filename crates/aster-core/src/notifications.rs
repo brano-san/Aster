@@ -238,7 +238,7 @@ impl App {
         let Some(p) = self.panes.get_mut(&pane) else { return };
         let Some(pos) = p.notes.live.iter().position(|n| n.ticket == ticket && n.generation == p.generation) else { return };
         let note = p.notes.live.remove(pos).unwrap();
-        if reason == NotificationEnd::Dismissed && note.report.close && p.exited.is_none() && !p.disconnected {
+        if reason == NotificationEnd::Dismissed && note.report.close && p.is_live() {
             self.push(Effect::Write { pane, origin: None, bytes: format!("\x1b]99;i={}:p=close;\x1b\\", note.id).into_bytes() });
         }
     }
@@ -256,7 +256,7 @@ impl App {
         if let Some(key) = key {
             self.show_tab_by_key(key);
             self.focus_pane(pane);
-            if note.report.activation && self.panes.get(&pane).is_some_and(|p| p.exited.is_none() && !p.disconnected) {
+            if note.report.activation && self.panes.get(&pane).is_some_and(|p| p.is_live()) {
                 self.push(Effect::Write { pane, origin: None, bytes: format!("\x1b]99;i={};\x1b\\", note.id).into_bytes() });
             }
         }
