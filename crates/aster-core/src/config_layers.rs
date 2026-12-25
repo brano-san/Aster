@@ -23,8 +23,39 @@ fn edit(table: &mut Table, path: &[String], value: Option<&Value>) {
     } else {
         if value.is_none() && !table.contains_key(key) { return; }
         let entry = table.entry(key.clone()).or_insert_with(|| Value::Table(Table::new()));
-        if let Some(child) = entry.as_table_mut() { edit(child, rest, value); }
+        if let Some(child) = entry.as_table_mut() {
+            edit(child, rest, value);
+            if value.is_none() && child.is_empty() { table.remove(key); }
+        }
     }
+}
+
+fn carried(source: Option<&Value>, before: Option<&Value>, after: &Value) -> Value {
+    match (source, before, after) {
+        (Some(Value::Table(source)), Some(Value::Table(before)), Value::Table(after)) => {
+            let mut next = source.clone();
+            next.retain(|key, _| after.contains_key(key) || !before.contains_key(key));
+            for (key, value) in after.iter().filter(|(key, value)| before.get(*key) != Some(*value)) {
+                next.insert(key.clone(), carried(source.get(key), before.get(key), value));
+            }
+            Value::Table(next)
+        }
+        (Some(Value::Array(source)), Some(Value::Array(before)), Value::Array(after)) if source.len() == before.len() => {
+            let same_length = before.len() == after.len();
+            Value::Array(after.iter().enumerate().map(|(index, item)| match origin(before, item, same_length.then_some(index)) {
+                Some(index) => carried(source.get(index), before.get(index), item),
+                None => item.clone(),
+            }).collect())
+        }
+        _ => after.clone(),
+    }
+}
+
+pub(crate) fn origin(before: &[Value], item: &Value, place: Option<usize>) -> Option<usize> {
+    fn named<'a>(item: &'a Value, field: &str) -> Option<&'a str> { item.get(field)?.as_str().filter(|name| !name.is_empty()) }
+    if let Some(id) = named(item, "id") { return before.iter().position(|old| named(old, "id") == Some(id)); }
+    named(item, "name").and_then(|name| before.iter().position(|old| named(old, "name") == Some(name)))
+        .or_else(|| before.iter().position(|old| old == item)).or(place)
 }
 
 fn changes(before: &Table, after: &Table, path: &mut Vec<String>, out: &mut Vec<(Vec<String>, Option<Value>)>) {
@@ -117,13 +148,20 @@ impl Layers {
 
     pub fn document(&self, config: &Config) -> Result<Table, toml::ser::Error> {
         let edited = Table::try_from(config)?;
+        let defaults = Table::try_from(Config::default())?;
         let mut delta = Vec::new();
         changes(&self.initial, &edited, &mut Vec::new(), &mut delta);
         let mut main = self.main.clone();
         for (path, value) in delta {
-            let cleared = value.is_none() && path[0] != "hotkeys" && lookup(&self.initial, &path).is_some_and(Value::is_array) && config.defined_below(&path);
-            let value = if cleared { Some(Value::Array(Vec::new())) } else { value };
-            if lookup(&self.active, &path).is_some() {
+            let before = lookup(&self.initial, &path);
+            let active = lookup(&self.active, &path);
+            let below = config.defined_below(&path);
+            let value = match value {
+                None if below && path[0] != "hotkeys" && before.is_some_and(Value::is_array) => Some(Value::Array(Vec::new())),
+                Some(value) if active.is_none() && !below && lookup(&defaults, &path) == Some(&value) => None,
+                value => value.map(|value| carried(active.or_else(|| lookup(&self.main, &path)), before, &value)),
+            };
+            if active.is_some() {
                 let layer = main.entry(SYSTEM).or_insert_with(|| Value::Table(Table::new()));
                 if let Some(layer) = layer.as_table_mut() { edit(layer, &path, value.as_ref()); }
             } else {

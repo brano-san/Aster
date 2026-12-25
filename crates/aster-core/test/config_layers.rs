@@ -124,3 +124,40 @@ fn deleting_one_of_two_entries_defined_below_survives_reload() {
         assert_eq!(again.macros.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["b"], "{layer}");
     }
 }
+
+#[test]
+fn unknown_keys_survive_every_edit_from_the_window() {
+    let text = "extra = 1\n[terminal]\nscrolback-lines = 5\nfont-size = 12\nscrollback-lines = 25000\n[later.nested]\nkey = 'x'\n[[macros]]\nname = 'a'\nsteps = ['copy']\nspeed = 3\n[[macros]]\nname = 'b'\nsteps = ['copy']\nspeed = 4\n[[highlights]]\npattern = 'x'\ncolor = '#ffffff'\nnote = 'n'\n[[profiles]]\nid = 'p'\nname = 'P'\ncommand = 'p.exe'\nfuture = true";
+    for prefix in ["", "[windows.terminal]\nfont='w'\n[linux.terminal]\nfont='l'\n"] {
+        let mut config = Config::parse(&format!("{text}\n{prefix}")).unwrap();
+        config = settings::set(&config, "terminal.font-size", 20.into()).unwrap();
+        config.macros.remove(0);
+        let step = config.macros[0].steps[0].clone();
+        config.macros[0].steps.push(step);
+        config.highlights[0].color = "#000000".into();
+        config.profiles[0].name = "Q".into();
+        config = reload(&config);
+        config = settings::set(&config, "terminal.font-size", Config::default().terminal.font_size.into()).unwrap();
+        let saved: Table = toml::from_str(&config.to_text()).unwrap();
+        assert_eq!(saved["extra"].as_integer(), Some(1));
+        assert_eq!(saved["terminal"]["scrolback-lines"].as_integer(), Some(5));
+        assert_eq!(saved["terminal"]["scrollback-lines"].as_integer(), Some(25000));
+        assert!(saved["terminal"].get("font-size").is_none(), "a value returned to the default leaves the file");
+        assert_eq!(saved["later"]["nested"]["key"].as_str(), Some("x"));
+        assert_eq!(saved["macros"].as_array().unwrap().len(), 1);
+        assert_eq!((saved["macros"][0]["speed"].as_integer(), saved["macros"][0]["steps"].as_array().unwrap().len()), (Some(4), 2));
+        assert_eq!((saved["highlights"][0]["note"].as_str(), saved["highlights"][0]["color"].as_str()), (Some("n"), Some("#000000")));
+        assert_eq!((saved["profiles"][0]["future"].as_bool(), saved["profiles"][0]["name"].as_str()), (Some(true), Some("Q")));
+        assert_eq!(saved.contains_key("linux"), !prefix.is_empty());
+    }
+}
+
+#[test]
+fn removed_entries_leave_nothing_behind_in_a_kept_source() {
+    let mut config = Config::parse("extra = 1\n[hotkeys]\ncopy = ['F5']\n[key-tables.move]\ntimeout-ms = 5\nsplit-right = ['X']\n[snippets.s]\ntext = 't'\n[profile-defaults.local]\nscheme = 'x'").unwrap();
+    config.hotkeys.remove("copy");
+    config.key_tables.clear();
+    config.snippets.clear();
+    config.profile_defaults.clear();
+    assert_eq!(config.to_text(), "version = 2\n\nextra = 1\n");
+}

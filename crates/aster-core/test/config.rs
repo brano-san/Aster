@@ -52,7 +52,7 @@ fn only_changed_nested_fields_and_user_tables_are_serialized() {
     assert_eq!(tree["terminal"].as_table().unwrap().len(), 2);
     assert_eq!(tree["terminal"]["search-options"].as_table().unwrap().len(), 1);
     assert_eq!(Config::parse(&text).unwrap(), config);
-    assert_eq!(Config::parse(&Config::defaults_text()).unwrap(), Config::default());
+    assert_eq!(Config { layers: None, ..Config::parse(&Config::defaults_text()).unwrap() }, Config::default());
     assert_eq!(Config::parse("[terminal]\nfont-size = 19").unwrap().terminal.font, Config::default().terminal.font);
 }
 

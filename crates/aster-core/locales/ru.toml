@@ -26,6 +26,7 @@
 "Archived text exceeds the 8 MiB processing limit" = "Объём текста архива превышает лимит обработки в 8 МиБ"
 "Syntax error" = "Ошибка синтаксиса"
 "Invalid configuration" = "Некорректные настройки"
+"Unknown keys are kept but do nothing: {keys}" = "Неизвестные ключи сохраняются, но не действуют: {keys}"
 "The configuration is valid" = "Настройки корректны"
 "The config file could not be read" = "Не удалось прочитать файл настроек"
 "Changes to settings are not saved until the file is fixed." = "Изменения настроек не сохраняются, пока файл не исправлен."

@@ -234,3 +234,14 @@ fn leaving_the_page_forgets_the_selected_button() {
     a.show_settings_page(page);
     assert_eq!(a.config_editor.selected, None);
 }
+
+#[test]
+fn unknown_keys_are_named_and_do_not_block_saving() {
+    let mut editor = ConfigEditor::default();
+    editor.receive(Some("[terminal]\nscrolback-lines = 5\n".into()));
+    let (status, warning) = editor.status(&Config::default());
+    assert!(warning && status.contains("terminal.scrolback-lines"), "{status}");
+    editor.file.insert("[mouse]\nwheel-lines = 4\n");
+    editor.changed();
+    assert!(editor.can_save(false));
+}

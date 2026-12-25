@@ -20,10 +20,13 @@ pub(crate) enum Button {
     Reload,
 }
 
+const SHOWN_KEYS: usize = 5;
+
 #[derive(Clone, Debug, Default)]
 enum Validation {
     #[default]
     Valid,
+    Unknown(String),
     Syntax { line: usize, message: String },
     Invalid(String),
 }
@@ -159,7 +162,14 @@ impl ConfigEditor {
             }
             Ok(value) => match Config::from_value(text, value) {
                 Ok(config) if config.read_only() => Validation::Invalid(config.read_only_message()),
-                Ok(_) => Validation::Valid,
+                Ok(_) => {
+                    let keys = crate::unknown_keys::find(text);
+                    if keys.is_empty() { return Validation::Valid; }
+                    let more = keys.len().saturating_sub(SHOWN_KEYS);
+                    let mut names = keys.into_iter().take(SHOWN_KEYS).collect::<Vec<_>>().join(", ");
+                    if more > 0 { names = format!("{names} {}", tf("and {count} more", &[("count", &more.to_string())])); }
+                    Validation::Unknown(tf("Unknown keys are kept but do nothing: {keys}", &[("keys", &names)]))
+                }
                 Err(error) => Validation::Invalid(error),
             },
         }
@@ -174,7 +184,7 @@ impl ConfigEditor {
     }
 
     pub fn can_save(&self, read_only: bool) -> bool {
-        self.writable(read_only) && self.modified && !self.conflict() && !self.pending() && matches!(self.validation, Validation::Valid)
+        self.writable(read_only) && self.modified && !self.conflict() && !self.pending() && matches!(self.validation, Validation::Valid | Validation::Unknown(_))
     }
 
     pub fn save_label(&self) -> &str {
@@ -194,7 +204,7 @@ impl ConfigEditor {
         if self.conflict() { return (t("The config file changed on disk").into(), true); }
         if self.pending() { return (t("Checking configuration…").into(), false); }
         match &self.validation {
-            Validation::Syntax { message, .. } | Validation::Invalid(message) => (message.clone(), true),
+            Validation::Syntax { message, .. } | Validation::Invalid(message) | Validation::Unknown(message) => (message.clone(), true),
             Validation::Valid => (t("The configuration is valid").into(), false),
         }
     }

@@ -977,10 +977,12 @@ impl Config {
     }
 
     fn from_document(text: &str, mut value: toml::Value, included: Vec<IncludedFile>) -> Result<Config, String> {
-        if included.is_empty() && value.get("windows").is_none() && value.get("linux").is_none() {
-            return Self::decode(text, value);
-        }
         let from = crate::config_schema::version(&value).ok_or_else(|| crate::i18n::t("The config version must be a nonnegative integer").to_owned())?;
+        if included.is_empty() && value.get("windows").is_none() && value.get("linux").is_none() {
+            let mut config = Self::decode(text, value.clone())?;
+            if let toml::Value::Table(main) = value { config.keep_source(crate::config_layers::normalize(main, from), toml::Table::new(), false)?; }
+            return Ok(config);
+        }
         if let Some(main) = value.as_table_mut() {
             *main = crate::config_layers::normalize(std::mem::take(main), from);
         }
@@ -995,12 +997,16 @@ impl Config {
         let active = crate::config_layers::apply(&mut merged, crate::config_layers::SYSTEM)?;
         let mut config = Self::decode(text, toml::Value::Table(merged))?;
         config.included = included;
-        if layered {
-            if let toml::Value::Table(main) = value {
-                config.layers = Some(std::sync::Arc::new(crate::config_layers::Layers::new(main, active, &config)?));
-            }
-        }
+        if let toml::Value::Table(main) = value { config.keep_source(main, active, layered)?; }
         Ok(config)
+    }
+
+    fn keep_source(&mut self, mut main: toml::Table, active: toml::Table, layered: bool) -> Result<(), String> {
+        main.remove("version");
+        if layered || !self.read_only() && crate::config_defaults::overrides(self).map_err(|e| e.to_string())? != main {
+            self.layers = Some(std::sync::Arc::new(crate::config_layers::Layers::new(main, active, self)?));
+        }
+        Ok(())
     }
 
     fn decode(text: &str, value: toml::Value) -> Result<Config, String> {
@@ -1030,13 +1036,13 @@ impl Config {
         for padding in [&mut terminal.padding_left, &mut terminal.padding_right, &mut terminal.padding_top, &mut terminal.padding_bottom] {
             finite(padding, defaults.padding_left, 0.0, 64.0);
         }
+        terminal.scrollback_lines = terminal.scrollback_lines.min(MAX_SCROLLBACK_LINES);
         let appearance = &mut self.appearance;
         let defaults = Appearance::default();
         finite(&mut appearance.density, defaults.density, 0.6, 1.4);
         finite(&mut appearance.opacity, defaults.opacity, 0.2, 1.0);
         finite(&mut appearance.background_image_opacity, defaults.background_image_opacity, 0.0, 1.0);
         finite(&mut appearance.background_blur, defaults.background_blur, 0.0, 1.0);
-        terminal.scrollback_lines = terminal.scrollback_lines.min(MAX_SCROLLBACK_LINES);
         finite(&mut appearance.dock_fill, defaults.dock_fill, 0.1, 1.0);
         finite(&mut appearance.dock_space, defaults.dock_space, 0.1, 1.0);
         finite(&mut appearance.profile_sidebar_width, defaults.profile_sidebar_width, crate::profile_sidebar::MIN_WIDTH, crate::profile_sidebar::MAX_WIDTH);

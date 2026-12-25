@@ -35,7 +35,7 @@ fn legacy_picker_setting_migrates_exactly_five_sources() {
     assert!(!config.to_text().contains("show-builtin-profiles"));
     assert_eq!(Config::parse(&config.to_text()).unwrap(), config);
     assert!(Config::parse(&format!("{old}\n[builtin-profiles]\nwsl = true")).unwrap().builtin_profiles.wsl);
-    assert_eq!(Config::parse("[picker]\nshow-builtin-profiles = true").unwrap(), Config::default());
+    assert_eq!(Config { layers: None, ..Config::parse("[picker]\nshow-builtin-profiles = true").unwrap() }, Config::default());
 }
 
 #[test]

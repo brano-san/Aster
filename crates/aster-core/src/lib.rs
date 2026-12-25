@@ -149,6 +149,7 @@ mod tab_motion;
 mod tab_picks;
 pub mod tabs;
 pub mod theme;
+mod unknown_keys;
 pub mod update;
 pub mod transfer_message;
 pub mod view;
