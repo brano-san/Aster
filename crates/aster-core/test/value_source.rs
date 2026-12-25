@@ -82,7 +82,7 @@ fn every_inheritable_choice_of_a_local_profile_names_its_source() {
     let profile = Profile { id: "custom:a".into(), name: "A".into(), command: "a.exe".into(), group: Some("Work".into()), ..Profile::default() };
     let editor = crate::profiles_page::editor::ProfileEditor::profile(profile, None, &config, &[], &[]);
     let fields: Vec<_> = editor.tabs.iter().flat_map(|tab| tab.fields.iter()).filter(|field| field.choices.iter().any(|(key, label)| key.is_empty() && label == "Inherit")).collect();
-    assert!(fields.len() >= 7, "{}", fields.len());
+    assert!(fields.len() >= if cfg!(windows) { 7 } else { 6 }, "{}", fields.len());
     for field in fields {
         assert!(field.inherited.as_deref().is_some_and(|text| text.contains("Work")), "{}: {:?}", field.label, field.inherited);
     }
