@@ -20,3 +20,12 @@ fn yo_and_ye_are_one_letter_in_settings_search() {
     assert_eq!(match_rank(&fold_query("отчет"), &["Отчёт"], &[], ""), 0);
     assert_eq!(match_rank(&fold_query("темная"), &["Тёмная схема"], &[], ""), 1);
 }
+
+#[test]
+fn shortcuts_are_found_by_their_keys_in_any_order() {
+    let keys = ["Ctrl-Shift-T".to_owned(), "F5".to_owned()];
+    let rank = |query| shortcut_rank(&Action::NewTab, None, &keys, query);
+    for query in ["ctrl-shift-t", "ctrl+shift+t", "shift ctrl t", "f5"] { assert_eq!(rank(query), Some(0), "{query}"); }
+    assert_eq!(rank("ctrl"), Some(3));
+    for query in ["ctrl-shift-tab", "f", "f55", "-"] { assert_eq!(rank(query), shortcut_rank(&Action::NewTab, None, &[], query), "{query}"); }
+}

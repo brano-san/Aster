@@ -37,13 +37,21 @@ impl App {
         }
     }
 
+    fn rebuild_keymap(&mut self) {
+        self.keymap = self.extension_keymap();
+        for page in self.settings.iter_mut().chain(self.settings_stash.iter_mut()) {
+            page.shortcut_keys = self.keymap.texts();
+            page.invalidate_measurements();
+        }
+    }
+
     pub(crate) fn refresh_extension_contributions(&mut self) {
         self.profile_badges.get_mut().clear();
         self.profiles.clone_from(&self.detected);
         self.profiles.extend(self.config.profiles.iter().cloned());
         self.profiles.extend(self.extension_profiles());
         self.reset_shortcut();
-        self.keymap = self.extension_keymap();
+        self.rebuild_keymap();
         self.sync_profile_page();
         self.sync_profile_sidebar();
         self.refresh_profile_choices();
@@ -156,10 +164,7 @@ impl App {
         }
         self.reset_shortcut();
         if keymap_changed {
-            self.keymap = self.extension_keymap();
-            for page in self.settings.iter_mut().chain(self.settings_stash.iter_mut()) {
-                page.invalidate_measurements();
-            }
+            self.rebuild_keymap();
         }
         if sync_changed { self.sync_settings_changed(); }
         if background_changed { self.request_background_image(); }

@@ -38,7 +38,14 @@ pub(crate) fn profile_shortcut(action: &Action) -> bool {
     matches!(action, Action::OpenProfile(_) | Action::OpenProfileGroup(_) | Action::SelectProfileGroup(_) | Action::SelectProfileSection(_))
 }
 
-pub(crate) fn shortcut_rank(action: &Action, name: Option<&str>, query: &str) -> Option<u8> {
+fn key_rank(keys: &[String], query: &str) -> Option<u8> {
+    let parts = |text: &str| text.split(['-', '+', ' ']).filter(|part| !part.is_empty()).map(str::to_lowercase).collect::<Vec<_>>();
+    let wanted = parts(query);
+    keys.iter().map(|key| parts(key)).filter(|key| !wanted.is_empty() && wanted.iter().all(|part| key.contains(part)))
+        .map(|key| if key.len() == wanted.len() { 0 } else { 3 }).min()
+}
+
+pub(crate) fn shortcut_rank(action: &Action, name: Option<&str>, keys: &[String], query: &str) -> Option<u8> {
     let source = action.source_label_for(name);
     let label = action.label_for(name);
     let id = action.id();
@@ -47,7 +54,8 @@ pub(crate) fn shortcut_rank(action: &Action, name: Option<&str>, query: &str) ->
     } else {
         format!("{SHORTCUTS} {} hotkey {source} {label} {id}", t(SHORTCUTS))
     };
-    found(&hay, query).then(|| match_rank(query, &[&label, &source], &[], &id))
+    let by_name = found(&hay, query).then(|| match_rank(query, &[&label, &source], &[], &id));
+    by_name.into_iter().chain(key_rank(keys, query)).min()
 }
 
 pub(crate) fn item_matches(item: usize, query: &str) -> bool {

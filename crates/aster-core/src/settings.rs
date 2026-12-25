@@ -276,6 +276,7 @@ pub struct SettingsPage {
     row_layout: std::cell::RefCell<Option<RowLayout>>,
     os: Os,
     tray_supported: Option<bool>,
+    pub(crate) shortcut_keys: std::collections::HashMap<Action, Vec<String>>,
     pub query: String,
     pub shown: Vec<usize>,
     pub selected: usize,
@@ -398,14 +399,21 @@ impl SettingsPage {
         page
     }
 
+    fn keys_of(&self, action: &Action) -> &[String] {
+        self.shortcut_keys.get(action).map_or(&[], Vec::as_slice)
+    }
+
     fn result_rank(&self, item: usize, query: &str) -> Option<(u8, usize)> {
         let rank = if let Some(setting) = SETTINGS.get(item) {
             match_rank(query, &[setting.label, t(setting.label)], &[setting.hint, t(setting.hint)], setting.key)
         } else if item < self.profile_base() {
             let rank = if let Some(entry) = self.profile_action(item) {
-                shortcut_rank(&entry.action, entry.name.as_deref(), query)?
+                shortcut_rank(&entry.action, entry.name.as_deref(), self.keys_of(&entry.action), query)?
             } else {
-                shortcut_rank(&shortcut_actions()[item - SETTINGS.len()], None, query)?
+                {
+                    let action = &shortcut_actions()[item - SETTINGS.len()];
+                    shortcut_rank(action, None, self.keys_of(action), query)?
+                }
             };
             return Some((rank, PAGES.iter().position(|page| *page == SHORTCUTS).unwrap()));
         } else if let Some(profile) = self.profile_at(item) {
@@ -767,6 +775,7 @@ impl App {
     pub(crate) fn fresh_settings_page(&self) -> SettingsPage {
         let mut page = SettingsPage { profiles: self.profile_rows(), profile_actions: self.dynamic_actions(), groups: self.config.groups.clone(), collapsed: self.profile_collapsed.clone(), schemes: self.scheme_rows(), vault: self.vault.clone(), launcher_installed: self.launcher_installed, default_terminal: self.default_terminal, installation: self.installation, restart_pending: self.restart_pending(), ..SettingsPage::default() };
         page.tray_supported = Some(self.tray_supported);
+        page.shortcut_keys = self.keymap.texts();
         page.sync = crate::sync_settings::Page { backend: self.config.sync.backend, ready: self.config.sync.ready(), entries: self.sync_view.entries.clone(), ..Default::default() };
         page.refilter();
         page
@@ -932,6 +941,20 @@ impl App {
         if self.settings.is_none() {
             self.restore_settings_page();
         }
+        self.dirty = true;
+    }
+
+    pub(crate) fn search_settings(&mut self, query: String) {
+        self.open_settings();
+        if !self.finish_inline_edit() { return; }
+        if self.settings.as_ref().is_some_and(|page| page.colors_page() || page.extensions_page() || PAGES[page.page] == VAULT) { self.show_settings_page(0); }
+        if let Some(page) = self.settings.as_mut() {
+            page.query = query;
+            page.selected = 0;
+            page.scroll = 0.0;
+            page.refilter();
+        }
+        self.reveal_selected();
         self.dirty = true;
     }
 

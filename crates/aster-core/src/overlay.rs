@@ -94,6 +94,7 @@ pub(crate) enum PickAction {
     Macro(crate::ui_target::Target<usize>),
     OpenSnapshot(crate::ui_target::Target<String>),
     ForgetSnapshot(crate::ui_target::Target<String>),
+    SearchSettings,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -157,6 +158,7 @@ pub struct Overlay {
     pub(crate) profile_section: Option<crate::picker::ProfileSection>,
     quick_provider: Option<Provider>,
     quick_ssh: bool,
+    offers_settings: bool,
     base: usize,
 }
 
@@ -184,7 +186,7 @@ impl Overlay {
 
     pub fn new(kind: OverlayKind, items: Vec<Pick>) -> Self {
         let base = items.len();
-        let mut o = Self { kind, opened_at: Instant::now(), items, query: String::new(), prepared: Query::default(), score_only: false, scores: Vec::new(), shown: Vec::new(), list_layout: Default::default(), selected: 0, scroll: 0, scroll_offset: None, scheme_import: None, terminal_import: None, question: None, extension_grant: None, parameters: None, project: None, workspace_target: None, finder: None, history_seq: 0, history: None, snippet_text: None, profile_section: None, profile_group: None, group_members: Vec::new(), quick_provider: None, quick_ssh: false, base };
+        let mut o = Self { kind, opened_at: Instant::now(), items, query: String::new(), prepared: Query::default(), score_only: false, scores: Vec::new(), shown: Vec::new(), list_layout: Default::default(), selected: 0, scroll: 0, scroll_offset: None, scheme_import: None, terminal_import: None, question: None, extension_grant: None, parameters: None, project: None, workspace_target: None, finder: None, history_seq: 0, history: None, snippet_text: None, profile_section: None, profile_group: None, group_members: Vec::new(), quick_provider: None, quick_ssh: false, offers_settings: false, base };
         o.refilter();
         o
     }
@@ -199,6 +201,11 @@ impl Overlay {
         self.quick_provider = provider;
         self.quick_ssh = ssh_available;
         self.refilter();
+        self
+    }
+
+    pub(crate) fn with_settings_search(mut self) -> Self {
+        self.offers_settings = true;
         self
     }
 
@@ -378,6 +385,10 @@ impl Overlay {
                 self.shown.insert(at, (self.items.len() - 1, Vec::new()));
             }
         }
+        if self.offers_settings && !self.query.trim().is_empty() {
+            self.shown.push((self.items.len(), Vec::new()));
+            self.items.push(Pick { action: PickAction::SearchSettings, label: tf("Search settings for “{query}”", &[("query", self.query.trim())]), value: self.query.trim().to_owned(), ..Pick::default() });
+        }
         self.selected = 0;
         self.scroll = 0;
     }
@@ -499,9 +510,13 @@ impl Overlay {
     }
 
     pub(crate) fn replace_commands(&mut self, section: CommandSection, rows: Vec<Pick>) -> bool {
+        let extra = self.items.split_off(self.base.min(self.items.len()));
         let start = self.items.partition_point(|p| p.section < section);
         let end = self.items.partition_point(|p| p.section <= section);
-        if self.items[start..end] == rows { return false; }
+        if self.items[start..end] == rows {
+            self.items.extend(extra);
+            return false;
+        }
         let selected = self.shown.get(self.selected).and_then(|&(index, _)| {
             if index < start { return Some(index); }
             if index >= end { return Some(index - (end - start) + rows.len()); }

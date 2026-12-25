@@ -125,6 +125,7 @@ impl App {
         if kind == OverlayKind::Profiles {
             overlay = overlay.with_quick_connect(Some(self.config.picker.quick_connect), self.quick_ssh().is_some());
         }
+        if kind == OverlayKind::Commands { overlay = overlay.with_settings_search(); }
         if kind == OverlayKind::Schemes {
             let current = self.current_scheme();
             if let Some(at) = overlay.shown.iter().position(|(i, _)| overlay.items[*i].value.eq_ignore_ascii_case(current)) {
@@ -157,6 +158,7 @@ impl App {
                 return;
             }
             PickAction::Profile(role) => return self.choose_profile_row(kind, role, &value),
+            PickAction::SearchSettings => return self.search_settings(value),
             PickAction::Value => {}
         }
         if let OverlayKind::FindFile(pane) = kind { return self.choose_file_hit(pane, &value, false); }

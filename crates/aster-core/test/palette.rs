@@ -238,3 +238,23 @@ fn the_applications_menu_is_offered_only_where_it_exists() {
     let picks = app().command_picks();
     assert_eq!(picks.iter().any(|pick| pick.value.ends_with("applications-menu")), cfg!(target_os = "linux"));
 }
+
+#[test]
+fn the_palette_hands_a_query_over_to_the_settings_search() {
+    let mut a = app();
+    a.run(Action::CommandSelector);
+    let labels = |a: &App| { let o = a.overlay.as_ref().unwrap(); o.shown.iter().map(|(i, _)| o.items[*i].label.clone()).collect::<Vec<_>>() };
+    let row = "Search settings for “cursor blink zz”";
+    assert!(!labels(&a).iter().any(|label| label.starts_with("Search settings for")));
+    a.overlay.as_mut().unwrap().set_query("tab");
+    assert!(labels(&a).len() > 1 && labels(&a).last().unwrap() == "Search settings for “tab”");
+    a.overlay.as_mut().unwrap().set_query("cursor blink zz");
+    assert_eq!(labels(&a), [row]);
+    a.refresh_dynamic_commands();
+    assert_eq!(labels(&a), [row]);
+    a.overlay.as_mut().unwrap().set_query("ctrl-shift-p");
+    a.on_key(crate::input::Key::Enter, crate::input::Mods::default());
+    let page = a.settings.as_ref().unwrap();
+    assert!(a.overlay.is_none() && page.query == "ctrl-shift-p" && page.searching());
+    assert_eq!(page.shortcut(page.shown[0]), Some(Action::CommandSelector));
+}

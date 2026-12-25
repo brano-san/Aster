@@ -1173,6 +1173,7 @@
 "This folder is empty" = "Папка пуста"
 "Nothing matches the filter" = "Ничего не подходит под фильтр"
 "Edit profile" = "Изменить профиль"
+"Search settings for “{query}”" = "Искать «{query}» в настройках"
 "Search settings" = "Поиск настроек"
 "No settings match" = "Подходящих настроек нет"
 "Enter replace  ·  Insert add  ·  Del clear  ·  Shift-Del restore defaults" = "Enter заменить  ·  Insert добавить  ·  Del очистить  ·  Shift-Del вернуть по умолчанию"

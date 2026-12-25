@@ -862,6 +862,12 @@ impl Keymap {
         Self { bindings, ..Self::default() }
     }
 
+    pub(crate) fn texts(&self) -> HashMap<Action, Vec<String>> {
+        let mut texts = HashMap::<_, Vec<_>>::new();
+        for (binding, action) in &self.bindings { texts.entry(action.clone()).or_default().push(format_binding(binding)); }
+        texts
+    }
+
     pub fn bindings_of<'a>(&'a self, action: &'a Action) -> impl Iterator<Item = &'a Binding> {
         self.by_action.get_or_init(|| {
             let mut index = std::collections::HashMap::new();
