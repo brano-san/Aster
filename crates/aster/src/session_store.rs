@@ -309,7 +309,7 @@ fn retry_final(mut write: impl FnMut() -> io::Result<()>, mut pause: impl FnMut(
 
 fn temporary(error: &io::Error) -> bool {
     #[cfg(windows)]
-    if matches!(error.raw_os_error(), Some(32 | 33)) { return true; }
+    if matches!(error.raw_os_error(), Some(5 | 32 | 33)) { return true; }
     matches!(error.kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
         | io::ErrorKind::ResourceBusy | io::ErrorKind::ExecutableFileBusy)
 }

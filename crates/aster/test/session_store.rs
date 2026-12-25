@@ -468,3 +468,16 @@ fn startup_and_unlock_prioritize_active_history_over_background_tabs() {
     assert!(disabled.windows[0].workspaces[0].closed.is_empty());
     assert!(disabled.windows[0].closed.is_empty());
 }
+
+#[cfg(windows)]
+#[test]
+fn final_save_waits_for_a_reader_that_forbids_replacing_the_session_file() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = crate::test_dir::TestDir::new("held-session");
+    let path = dir.join("session.json");
+    std::fs::write(&path, "stale").unwrap();
+    let mut reader = Some(std::fs::OpenOptions::new().read(true).share_mode(3).open(&path).unwrap());
+    let mut pauses = 0;
+    retry_final(|| aster_platform::atomic_file::write::<crate::Native>(&path, b"fresh"), |_| { reader.take(); pauses += 1; }).unwrap();
+    assert_eq!((pauses, std::fs::read_to_string(&path).unwrap().as_str()), (1, "fresh"));
+}
