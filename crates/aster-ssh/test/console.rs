@@ -34,6 +34,19 @@ fn a_visible_answer_is_echoed_and_resizes_are_remembered() {
 }
 
 #[test]
+fn lines_after_the_first_answer_wait_for_the_next_question() {
+    let (mut c, out, tx) = console();
+    tx.send(Input::Data(b"ann\rsec".to_vec())).unwrap();
+    tx.send(Input::Data(b"ret\r\nyes\r".to_vec())).unwrap();
+    assert_eq!(block(c.ask("Login as: ", true)).as_deref(), Some("ann"));
+    assert_eq!(block(c.ask("Password: ", false)).as_deref(), Some("secret"));
+    c.forget_typed_ahead();
+    tx.send(Input::Data(b"no\r".to_vec())).unwrap();
+    assert_eq!(block(c.ask("Continue? ", true)).as_deref(), Some("no"));
+    assert_eq!(shown(&out), "Login as: ann\r\nPassword: \r\nContinue? no\r\n");
+}
+
+#[test]
 fn ctrl_c_or_closing_the_pane_cancels_the_question() {
     let (mut c, _, tx) = console();
     tx.send(Input::Data(b"ab\x03".to_vec())).unwrap();

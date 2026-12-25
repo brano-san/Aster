@@ -94,6 +94,7 @@ pub struct Console {
     format_error: fn(&str) -> String,
     pub(crate) proxy_factory: Option<crate::client::ProxyFactory>,
     pub(crate) reads: std::sync::Arc<crate::sftp_reads::Queue>,
+    typed_ahead: Vec<u8>,
 }
 
 pub fn crlf(text: &str) -> String {
@@ -102,7 +103,7 @@ pub fn crlf(text: &str) -> String {
 
 impl Console {
     pub fn new(out: Sender<Vec<u8>>, input: UnboundedReceiver<Input>, size: (u16, u16)) -> Self {
-        Self { #[cfg(test)] io: Default::default(), out: std::sync::Arc::new(out), stop_shell: Default::default(), flow: None, input: Some(input), size, closed: false, interactive: None, forwards: None, proxy_factory: None, reads: Default::default(), format_error: str::to_owned, diagnostic: aster_proto::ssh_diagnostic::Diagnostic::english }
+        Self { #[cfg(test)] io: Default::default(), out: std::sync::Arc::new(out), stop_shell: Default::default(), flow: None, input: Some(input), size, closed: false, interactive: None, forwards: None, proxy_factory: None, reads: Default::default(), typed_ahead: Vec::new(), format_error: str::to_owned, diagnostic: aster_proto::ssh_diagnostic::Diagnostic::english }
     }
 
     pub fn with_error_formatter(mut self, format_error: fn(&str) -> String) -> Self {
@@ -155,12 +156,20 @@ impl Console {
         input
     }
 
+    pub(crate) fn forget_typed_ahead(&mut self) { self.typed_ahead.clear(); }
+
     pub async fn ask(&mut self, prompt: &str, echo: bool) -> Option<String> {
         self.print(prompt);
         let mut editor = InputProcessor::new(InputMode::Readline);
         loop {
-            match self.next().await? {
-                Input::Data(bytes) => {
+            let input = if self.typed_ahead.is_empty() { self.next().await? } else { Input::Data(std::mem::take(&mut self.typed_ahead)) };
+            match input {
+                Input::Data(mut bytes) => {
+                    if let Some(end) = bytes.iter().position(|byte| matches!(byte, b'\r' | b'\n')) {
+                        let next = end + if bytes[end..].starts_with(b"\r\n") { 2 } else { 1 };
+                        self.typed_ahead = bytes.split_off(next);
+                        bytes.truncate(end + 1);
+                    }
                     let p = editor.feed(&bytes);
                     if p.send == [3] {
                         if echo { self.write(p.echo); } else { self.write(b"^C\r\n".to_vec()); }

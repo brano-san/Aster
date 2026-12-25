@@ -1181,6 +1181,7 @@ impl Client {
     async fn typed_host_key_answer(&mut self, c: &mut Console) -> Result<crate::console::HostKeyDecision, russh::Error> {
         loop {
             let prompt = "Are you sure you want to continue connecting (yes/no)? ";
+            c.forget_typed_ahead();
             let answer = if let Some(pending) = &mut self.pending {
                 tokio::select! {
                     biased;
