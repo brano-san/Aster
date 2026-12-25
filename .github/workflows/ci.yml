@@ -171,6 +171,13 @@ jobs:
             Copy-Item -Path (Join-Path $console '*') -Destination target/dist
             Compress-Archive -Path target/dist/aster.exe, target/dist/conpty.dll, target/dist/OpenConsole.exe, target/dist/THIRD-PARTY-LICENSES.txt, LICENSE, README.md -DestinationPath "target/packages/aster-$version-x86_64-windows.zip"
           }
+      - name: Start the packaged program
+        shell: pwsh
+        run: |
+          $package = Get-Item target/packages/*
+          $folder = New-Item -ItemType Directory (Join-Path $env:RUNNER_TEMP 'packaged')
+          if ($package.Extension -eq ".zip") { Expand-Archive -LiteralPath $package -DestinationPath $folder } else { Copy-Item -LiteralPath $package -Destination (Join-Path $folder 'aster.exe') }
+          & .github/started-version.ps1 -Program (Join-Path $folder 'aster.exe') -Version ($package.Name -replace '^aster-(.*)-x86_64-windows.*$', '$1')
       - name: actions/upload-artifact v7.0.2
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -209,6 +216,13 @@ jobs:
           cp -R assets/linux/hicolor/. "$package/share/icons/hicolor/"
           cp assets/aster-128.png "$package/share/icons/hicolor/128x128/apps/aster.png"
           tar -C target/packages -czf "target/packages/$name.tar.gz" "$name"
+          mkdir "$RUNNER_TEMP/packaged"
+          tar -C "$RUNNER_TEMP/packaged" -xzf "target/packages/$name.tar.gz"
+          started=$(timeout 60 "$RUNNER_TEMP/packaged/$name/aster" --version)
+          if [ "$started" != "Aster $version" ]; then
+            echo "::error::the packaged program reports '$started' instead of 'Aster $version'"
+            exit 1
+          fi
       - name: actions/upload-artifact v7.0.2
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -254,7 +268,7 @@ jobs:
 
   draft:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [windows, linux, deps-isolation, windows-package, linux-package, signing-tool]
+    needs: [windows, linux, minimum-rust, deps-isolation, windows-package, linux-package, signing-tool]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
