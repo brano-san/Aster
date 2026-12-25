@@ -90,17 +90,17 @@ fn plain_profiles_are_not_wrapped() {
 fn keys_are_edited_while_transfers_and_login_replies_go_raw() {
     let fake = fake();
     let mut spawned = wrap(fake.spawned, Some(&line_mode()));
+    fake.output.send(b"login:".to_vec()).unwrap();
+    assert_eq!(fake.raw.recv_timeout(WAIT).unwrap(), b"admin\r");
     spawned.writer.write_all(b"ab").unwrap();
-    let mut shown = [0u8; b"\r> \x1b[K\r> ab\x1b[K".len()];
+    let mut shown = [0u8; b"\r> \x1b[K\r\x1b[Klogin:\r\n\r> \x1b[K\r> ab\x1b[K".len()];
     spawned.reader.read_exact(&mut shown).unwrap();
-    assert_eq!(&shown, b"\r> \x1b[K\r> ab\x1b[K");
+    assert_eq!(&shown, b"\r> \x1b[K\r\x1b[Klogin:\r\n\r> \x1b[K\r> ab\x1b[K");
     assert!(fake.keys.try_recv().is_err());
     spawned.writer.write_all(b"\r").unwrap();
     assert_eq!(fake.keys.recv_timeout(WAIT).unwrap(), b"ab\r");
     spawned.raw.as_mut().unwrap().write_all(b"\x18B0\r").unwrap();
     assert_eq!(fake.raw.recv_timeout(WAIT).unwrap(), b"\x18B0\r");
-    fake.output.send(b"login:".to_vec()).unwrap();
-    assert_eq!(fake.raw.recv_timeout(WAIT).unwrap(), b"admin\r");
     assert!(fake.keys.try_recv().is_err());
 }
 
@@ -266,8 +266,8 @@ fn blocked_input_does_not_stop_output_after_a_login_prompt() {
     let options = Stream { login: line_mode().login, ..Default::default() };
     let spawned = wrap(fake.spawned, Some(&options));
     let mut writer = spawned.writer;
-    let input = std::thread::spawn(move || writer.write_all(b"input"));
-    assert_eq!(writes.recv_timeout(WAIT).unwrap(), b"input");
+    let input = std::thread::spawn(move || writer.write_all(b"\r"));
+    assert_eq!(writes.recv_timeout(WAIT).unwrap(), b"\r");
     let (read, output) = unbounded();
     let mut reader = spawned.reader;
     std::thread::spawn(move || {
@@ -324,6 +324,41 @@ fn transformed_backlog() {
         assert_eq!(io::copy(&mut spawned.reader, &mut io::sink()).unwrap(), queued as u64);
         assert_eq!((spawned.wait)(), Some(0));
     }
+}
+
+fn password_step() -> Stream {
+    Stream { login: Some(vec![LoginStep { expect: "password:".into(), send: r"hunter2\r".into(), ..Default::default() }]), ..Default::default() }
+}
+
+#[test]
+fn typing_a_command_disarms_an_unmatched_login_step() {
+    for protected in [false, true] {
+        let fake = fake();
+        let mut session = wrap(fake.spawned, Some(&password_step()));
+        assert!(!session.pty.login_ready());
+        if protected { session.pty.protected_writer().unwrap()(b"typed".to_vec()).unwrap(); }
+        else { session.writer.write_all(b"s").unwrap(); }
+        assert!(session.pty.login_ready());
+        fake.keys.recv_timeout(WAIT).unwrap();
+        fake.output.send(b"other password:".to_vec()).unwrap();
+        drop(fake.output);
+        let mut shown = String::new();
+        session.reader.read_to_string(&mut shown).unwrap();
+        assert_eq!(shown, "other password:");
+        session.raw.as_mut().unwrap().write_all(b"after").unwrap();
+        assert_eq!(fake.raw.recv_timeout(WAIT).unwrap(), b"after");
+    }
+}
+
+#[test]
+fn a_bare_enter_keeps_the_login_script() {
+    let fake = fake();
+    let mut session = wrap(fake.spawned, Some(&password_step()));
+    session.writer.write_all(b"\r").unwrap();
+    session.writer.write_all(b"\x1b[?62c").unwrap();
+    assert!(!session.pty.login_ready());
+    fake.output.send(b"password:".to_vec()).unwrap();
+    assert_eq!(fake.raw.recv_timeout(WAIT).unwrap(), b"hunter2\r");
 }
 
 #[test]

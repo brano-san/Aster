@@ -67,6 +67,34 @@ pub fn unescape(text: &str) -> Vec<u8> {
     output
 }
 
+pub fn is_typed(mut keys: &[u8]) -> bool {
+    loop {
+        keys = match keys {
+            [] => return false,
+            [b'\r' | b'\n', rest @ ..] => rest,
+            [0x1b, b'[', rest @ ..] => match rest.iter().position(|byte| (0x40..=0x7e).contains(byte)) {
+                Some(end) if is_terminal_answer(&rest[..end], rest[end]) => &rest[end + 1..],
+                _ => return true,
+            },
+            [0x1b, b']' | b'P' | b'_', rest @ ..] => match rest.iter().position(|byte| matches!(byte, 7 | 0x1b)) {
+                Some(end) if rest[end] == 7 => &rest[end + 1..],
+                Some(end) if rest.get(end + 1) == Some(&b'\\') => &rest[end + 2..],
+                _ => return true,
+            },
+            _ => return true,
+        };
+    }
+}
+
+fn is_terminal_answer(parameters: &[u8], last: u8) -> bool {
+    match last {
+        b'c' | b'n' | b'R' | b't' | b'x' | b'y' => true,
+        b'I' | b'O' => parameters.is_empty(),
+        b'u' => parameters.starts_with(b"?"),
+        _ => false,
+    }
+}
+
 pub struct ScriptRunner {
     scripts: Vec<Script>,
     patterns: Vec<Option<Regex>>,

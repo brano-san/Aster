@@ -13,6 +13,7 @@ struct Keys {
     line: Line,
     outgoing: Arc<Mutex<Outgoing>>,
     display: Option<Arc<Display>>,
+    login: Option<Arc<aster_platform::LoginGate>>,
 }
 
 struct Duplex {
@@ -55,7 +56,9 @@ impl Pty for StreamPty {
         if self.inner.host_session_id().is_some() || protected.is_some() { return protected; }
         let line = self.line.upgrade()?;
         let outgoing = self.outgoing.upgrade()?;
+        let login = self.login.clone();
         Some(Box::new(move |bytes| {
+            if let Some(login) = &login { login.complete(); }
             let bytes = outgoing.lock().map_err(|_| io::ErrorKind::BrokenPipe)?.protected_input(&bytes);
             let mut writer = line.lock().map_err(|_| io::ErrorKind::BrokenPipe)?;
             writer.write_all(&bytes)?;
@@ -87,6 +90,7 @@ impl Pty for StreamPty {
 
 impl Write for Keys {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if let Some(login) = self.login.take_if(|login| login.ready() || aster_proto::scripts::is_typed(buf)) { login.complete(); }
         let (send, echo) = {
             let mut outgoing = self.outgoing.lock().map_err(|_| io::ErrorKind::BrokenPipe)?;
             let (send, echo) = outgoing.feed_echo(buf);
@@ -167,7 +171,7 @@ fn wrap_writer(spawned: Spawned, options: &StreamOptions) -> Spawned {
     };
     Spawned {
         pty: Box::new(pty), reader, wait, raw: Some(raw),
-        writer: Box::new(Keys { line, outgoing, display: None }),
+        writer: Box::new(Keys { line, outgoing, display: None, login: None }),
     }
 }
 
@@ -189,11 +193,11 @@ fn wrap_display(spawned: Spawned, mut options: StreamOptions, timeout: Option<st
     };
     let (mut incoming, _) = Incoming::new(&options);
     let login = script.as_ref().map(|_| Arc::<aster_platform::LoginGate>::default());
-    let mut completion = login.clone();
+    let typing = login.clone();
     let mut transfer = pty.transfer_writer();
-    let mut replies = script.as_ref().map(|_| {
+    let mut replies = login.clone().map(|login| {
         let error = data_tx.clone();
-        let replies = crate::login_writer::connect(&mut line, &mut raw, transfer.clone(), move || login_failed(&error));
+        let replies = crate::login_writer::connect(&mut line, &mut raw, transfer.clone(), login, move || login_failed(&error));
         if replies.available() { transfer = replies.transfer_writer(); }
         if !replies.available() { login_failed(&data_tx); }
         replies
@@ -201,15 +205,17 @@ fn wrap_display(spawned: Spawned, mut options: StreamOptions, timeout: Option<st
     let timestamps = options.timestamps;
     let display = data_tx.clone();
     let input = outgoing.clone();
+    let stopped = login.clone();
     let receive = move || {
         if let Some(error) = error {
             if !data_tx.stage(format!("\x1b[31mLogin script: {error}\x1b[0m\r\n").into_bytes())() { return; }
         }
         let mut respond = |data: Option<&[u8]>| {
+            if stopped.as_ref().is_some_and(|login| login.ready()) { script = None; }
             let (Some(runner), Some(replies)) = (&mut script, &mut replies) else { return };
             let bytes = match data { Some(bytes) => runner.feed(bytes), None => runner.start() };
             let done = runner.done();
-            replies.send(bytes, if done { completion.take() } else { None }, || login_failed(&data_tx));
+            replies.send(bytes, done, || login_failed(&data_tx));
             if done || !replies.available() { script = None; }
         };
         respond(None);
@@ -243,7 +249,7 @@ fn wrap_display(spawned: Spawned, mut options: StreamOptions, timeout: Option<st
     Spawned {
         pty: Box::new(StreamPty { transfer, login, duplex: Some(Duplex { stop, display: display.clone() }), inner: pty, line: Arc::downgrade(&line), outgoing: Arc::downgrade(&outgoing) }),
         reader: Box::new(display.reader(drained)),
-        writer: Box::new(Keys { line, outgoing, display: Some(display) }),
+        writer: Box::new(Keys { line, outgoing, display: Some(display), login: typing }),
         raw: Some(Box::new(Locked(raw))),
         wait: Box::new(move || {
             let code = wait();

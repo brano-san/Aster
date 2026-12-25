@@ -226,3 +226,13 @@ fn zero_length_regex_advances_script() {
     assert_eq!(runner.feed(b""), b"okdone");
     assert!(runner.done());
 }
+
+#[test]
+fn only_enter_and_terminal_answers_do_not_count_as_typing() {
+    for silent in [b"".as_slice(), b"\r", b"\r\n", b"\x1b[?62;4c", b"\x1b[12;40R\r", b"\x1b[I", b"\x1b[O", b"\x1b[?1u", b"\x1b]11;rgb:0/0/0\x07", b"\x1bP>|Aster\x1b\\", b"\x1b_Gi=1;OK\x1b\\\x1b[0n"] {
+        assert!(!is_typed(silent), "{silent:?}");
+    }
+    for typed in [b"a".as_slice(), b" ", b"\x03", b"\x7f", b"\x1b", b"\x1b[A", b"\x1bOP", b"\x1b[200~x\x1b[201~", b"\x1b[97;5u", b"\x1b[I\x1b[A", b"\r\ra", b"\x1bP", b"\x1b]a\r", b"\x1b[12"] {
+        assert!(is_typed(typed), "{typed:?}");
+    }
+}

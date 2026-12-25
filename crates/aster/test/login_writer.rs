@@ -5,7 +5,7 @@ fn full_reply_queue_reports_once_and_stops_the_script() {
     let (queue, incoming) = bounded(SLOTS);
     let mut replies = Replies(Some(queue));
     let mut failures = 0;
-    for i in 0..SLOTS + 2 { replies.send(vec![i as u8], None, || failures += 1); }
+    for i in 0..SLOTS + 2 { replies.send(vec![i as u8], false, || failures += 1); }
     assert_eq!(failures, 1);
     assert_eq!(incoming.try_iter().map(|r| r.bytes[0]).collect::<Vec<_>>(), (0..SLOTS as u8).collect::<Vec<_>>());
     assert!(!replies.available());
@@ -22,9 +22,9 @@ fn login_inputs_reuse_acknowledgements_and_small_buffers() {
     GROWTH.set(0);
     let mut keys: Line = Arc::new(Mutex::new(Box::new(io::sink())));
     let mut raw = keys.clone();
-    let mut replies = connect(&mut keys, &mut raw, None, || panic!());
     let login = Arc::<aster_platform::LoginGate>::default();
-    replies.send(vec![13], Some(login.clone()), || panic!());
+    let mut replies = connect(&mut keys, &mut raw, None, login.clone(), || panic!());
+    replies.send(vec![13], true, || panic!());
     for i in 0..10_000 {
         let line = if i % 2 == 0 { &keys } else { &raw };
         line.lock().unwrap().write_all(b"12345678").unwrap();
@@ -48,7 +48,7 @@ fn login_worker_failure_releases_both_inputs() {
     }
     let mut keys: Line = Arc::new(Mutex::new(Box::new(Broken)));
     let mut raw = keys.clone();
-    let _replies = connect(&mut keys, &mut raw, None, || panic!());
+    let _replies = connect(&mut keys, &mut raw, None, Arc::default(), || panic!());
     assert!(keys.lock().unwrap().write_all(b"x").is_err());
     assert!(raw.lock().unwrap().write_all(b"y").is_err());
 }
