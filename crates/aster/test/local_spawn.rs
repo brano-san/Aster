@@ -378,3 +378,26 @@ fn locking_during_spawn_discards_keys_but_preserves_protocol_replies() {
     drop(spawns);
     worker.finish();
 }
+
+#[test]
+fn the_end_of_the_system_session_waits_for_the_queued_save() {
+    use std::sync::mpsc::RecvTimeoutError;
+    let (jobs, worker) = LocalSpawns::new().unwrap();
+    let (release, held) = bounded::<()>(1);
+    let saved = Arc::new(AtomicBool::new(false));
+    let written = saved.clone();
+    let (save, finished) = tracked(move || {
+        held.recv().unwrap();
+        written.store(true, Ordering::Release);
+    });
+    assert!(jobs.enqueue_save(save));
+    assert_eq!(finished.recv_timeout(Duration::from_millis(300)), Err(RecvTimeoutError::Timeout));
+    release.send(()).unwrap();
+    assert_eq!(finished.recv_timeout(Duration::from_secs(5)), Err(RecvTimeoutError::Disconnected));
+    assert!(saved.load(Ordering::Acquire));
+    drop(jobs);
+    worker.finish();
+    let (refused, finished) = tracked(|| panic!());
+    drop(refused);
+    assert_eq!(finished.recv_timeout(Duration::from_secs(5)), Err(RecvTimeoutError::Disconnected));
+}

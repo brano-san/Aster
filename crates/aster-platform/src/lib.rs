@@ -224,6 +224,7 @@ pub trait WindowHandler<W: WindowSystem> {
     }
     fn open_failed(&mut self, _request: Option<OpenId>) {}
     fn event(&mut self, window: &W::Window, event: Event);
+    fn take_session_save(&mut self) -> Option<std::sync::mpsc::Receiver<()>> { None }
     fn hit_test(&mut self, window: &W::Window, x: f32, y: f32) -> HitArea;
     fn redraw(&mut self, window: &W::Window);
     fn before_wake(&mut self) {}

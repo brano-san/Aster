@@ -397,7 +397,10 @@ struct Probe {
     windows: WindowId,
     start: aster_core::config::StartState,
     frames: Rc<Cell<usize>>,
+    session_save: Option<std::sync::mpsc::Receiver<()>>,
 }
+
+static SESSION_SAVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 type ProbeCheck = fn(&Node<Probe>);
 
@@ -423,7 +426,17 @@ impl WindowHandler<Win32> for Probe {
         }
         self.start
     }
-    fn event(&mut self, _: &Win32Window, _: Event) {}
+    fn event(&mut self, _: &Win32Window, event: Event) {
+        if !matches!(event, Event::SessionEnding) { return; }
+        let (saving, saved) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            SESSION_SAVED.store(true, std::sync::atomic::Ordering::Release);
+            drop(saving);
+        });
+        self.session_save = Some(saved);
+    }
+    fn take_session_save(&mut self) -> Option<std::sync::mpsc::Receiver<()>> { self.session_save.take() }
     fn hit_test(&mut self, _: &Win32Window, _: f32, _: f32) -> HitArea { HitArea::Client }
     fn woken(&mut self, _: &Win32Window) {}
     fn redraw(&mut self, _: &Win32Window) { self.frames.set(self.frames.get() + 1); }
@@ -433,7 +446,7 @@ impl WindowHandler<Win32> for Probe {
 fn probe_windows(windows: WindowId, start: aster_core::config::StartState, check: ProbeCheck) {
     PROBE.set(Some((check, Err(Box::new("probe did not run")))));
     let options = WindowOptions { title: String::new(), frame: WindowFrame::Custom, placement: None, dark: false, visible: false };
-    Win32::new().unwrap().run(options, Probe { windows, start, frames: Rc::default() }).unwrap();
+    Win32::new().unwrap().run(options, Probe { windows, start, frames: Rc::default(), session_save: None }).unwrap();
     if let Err(panic) = PROBE.take().unwrap().1 { std::panic::resume_unwind(panic); }
 }
 
@@ -521,4 +534,16 @@ fn hotkey_without_windows_opens_exactly_one_window() {
         hub_dispatch::<Background>(ctx, WM_HUB_EVENT, WPARAM(0), LPARAM(0));
         assert_eq!((shared.handler.borrow().created, shared.nodes().len(), hotkeys.get()), (1, 1, 1));
     }
+}
+
+#[test]
+fn ending_the_system_session_returns_only_after_the_session_is_saved() {
+    probe_windows(1, aster_core::config::StartState::Normal, |node| unsafe {
+        let hwnd = node.window.hwnd();
+        SendMessageW(hwnd, WM_ENDSESSION, Some(WPARAM(0)), Some(LPARAM(0)));
+        assert!(!SESSION_SAVED.load(std::sync::atomic::Ordering::Acquire));
+        SendMessageW(hwnd, WM_ENDSESSION, Some(WPARAM(1)), Some(LPARAM(0)));
+        assert!(SESSION_SAVED.load(std::sync::atomic::Ordering::Acquire));
+        assert!(node.shared().nodes().is_empty());
+    });
 }

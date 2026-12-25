@@ -115,6 +115,14 @@ pub fn claim_host(app: &mut aster_core::app::App, owner: Option<PaneId>, host: u
     if let Some(pane) = owner { app.set_pane_host_id(pane, Some(host)); }
 }
 
+pub fn tracked(job: impl FnOnce() + Send + 'static) -> (impl FnOnce() + Send + 'static, std::sync::mpsc::Receiver<()>) {
+    let (running, finished) = std::sync::mpsc::channel();
+    (move || {
+        job();
+        drop(running);
+    }, finished)
+}
+
 pub struct LocalSpawns {
     queue: Sender<Job>,
     cleanup: Sender<Job>,

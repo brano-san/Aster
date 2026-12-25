@@ -31,6 +31,7 @@ const WM_HUB_EVENT: u32 = WM_APP + 3;
 const TIMER_ID: usize = 1;
 const OCCLUSION_TIMER: usize = 2;
 const MOVE_TIMER: usize = 3;
+const SESSION_SAVE_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
 const HOTKEY_ID: i32 = 1;
 
 fn bring_forward(hwnd: HWND) {
@@ -1995,6 +1996,10 @@ unsafe fn handle<H: WindowHandler<Win32>>(s: &Node<H>, hwnd: HWND, msg: u32, wp:
         WM_ENDSESSION => {
             if wp.0 != 0 {
                 s.send(Event::SessionEnding);
+                let saving = s.shared().handler.try_borrow_mut().ok().and_then(|mut handler| handler.take_session_save());
+                if saving.is_some_and(|saved| saved.recv_timeout(SESSION_SAVE_LIMIT) == Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+                    tracing::warn!("the session was not saved before the system ended it");
+                }
                 let _ = DestroyWindow(hwnd);
             }
             Some(LRESULT(0))
