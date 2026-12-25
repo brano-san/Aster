@@ -535,7 +535,7 @@ impl TextBackend for LinuxText {
         out.data.clear();
         let bytes = (p.width * p.height) as usize * if out.color { 4 } else { 1 };
         let Some(pixels) = self.image.data.get(..bytes) else { return false };
-        if out.color {
+        if out.color && !matches!(self.image.source, Source::ColorOutline(_)) {
             out.data.extend(pixels.as_chunks::<4>().0.iter().flat_map(premultiplied));
         } else {
             out.data.extend_from_slice(pixels);

@@ -107,3 +107,43 @@ fn placed_burst_releases_storage() {
     eprintln!("linux_placed_bytes={bytes}");
     assert!(placed.capacity() <= 65536);
 }
+
+fn with_white_layer(font: &[u8], glyph: u16) -> Vec<u8> {
+    let short = |at: usize| u16::from_be_bytes(font[at..at + 2].try_into().unwrap());
+    let long = |at: usize| u32::from_be_bytes(font[at..at + 4].try_into().unwrap());
+    let shorts = |values: &[u16]| values.iter().flat_map(|v| v.to_be_bytes()).collect::<Vec<u8>>();
+    let mut tables: Vec<([u8; 4], Vec<u8>)> = (0..usize::from(short(4))).map(|i| {
+        let entry = 12 + 16 * i;
+        let (start, length) = (long(entry + 8) as usize, long(entry + 12) as usize);
+        (font[entry..entry + 4].try_into().unwrap(), font[start..start + length].to_vec())
+    }).collect();
+    tables.push((*b"COLR", shorts(&[0, 1, 0, 14, 0, 20, 1, glyph, 0, 1, glyph, 0])));
+    tables.push((*b"CPAL", shorts(&[0, 1, 1, 1, 0, 14, 0, 0xFFFF, 0xFFFF])));
+    tables.sort();
+    let mut out = [&font[..4], &shorts(&[tables.len() as u16, 0, 0, 0])].concat();
+    let mut offset = 12 + 16 * tables.len();
+    for (tag, data) in &tables {
+        out.extend_from_slice(tag);
+        for value in [0, offset as u32, data.len() as u32] { out.extend(value.to_be_bytes()); }
+        offset += data.len().next_multiple_of(4);
+    }
+    for (_, data) in &tables {
+        out.extend_from_slice(data);
+        out.resize(out.len().next_multiple_of(4), 0);
+    }
+    out
+}
+
+#[test]
+fn color_outline_edges_are_premultiplied_once() {
+    let mut text = LinuxText::new();
+    let sans = text.load(fonts::SANS, 0, false).unwrap();
+    let id = text.faces[sans as usize].charmap.map('O');
+    let font = text.load(with_white_layer(fonts::SANS, id).leak(), 0, false).unwrap();
+    let mut bitmap = GlyphBitmap::default();
+    assert!(text.rasterize(GlyphKey { font, id, size_q: 32 * 4, subpx: 0 }, &mut bitmap));
+    assert!(bitmap.color);
+    let pixels = bitmap.data.as_chunks::<4>().0;
+    assert!(pixels.iter().any(|p| (64..192).contains(&p[3])));
+    for p in pixels { assert!(p[..3].iter().all(|c| c.abs_diff(p[3]) <= 2), "{p:?}"); }
+}
