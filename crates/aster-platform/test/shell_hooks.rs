@@ -69,7 +69,7 @@ fn marks_of(bash: &std::path::Path, home: &std::path::Path, args: &[String], env
     use std::io::{Read, Write};
     let (mut output, writer) = std::io::pipe().unwrap();
     let mut command = std::process::Command::new(bash);
-    command.arg("--noprofile").args(args).env_remove("PROMPT_COMMAND").env_remove("PS0").env("HOME", home).envs(env.iter().copied())
+    command.args(["--noprofile", "--noediting"]).args(args).env_remove("PROMPT_COMMAND").env_remove("PS0").env("HOME", home).envs(env.iter().copied())
         .stdin(std::process::Stdio::piped()).stdout(writer.try_clone().unwrap()).stderr(writer);
     let mut child = command.spawn().unwrap();
     drop(command);
