@@ -4,6 +4,15 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub fn is_temp(name: &str, stem: &str) -> bool {
+    let Some(parts) = name.strip_prefix(stem).and_then(|n| n.strip_prefix('.')).and_then(|n| n.strip_suffix(".tmp")) else { return false };
+    let mut count = 0;
+    parts.split('.').all(|part| {
+        count += 1;
+        !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
+    }) && count == 3
+}
+
 pub fn write<P: Platform>(path: &Path, bytes: &[u8]) -> io::Result<()> {
     replace::<P>(path, bytes, None, |temp| fs::rename(temp, path))
 }

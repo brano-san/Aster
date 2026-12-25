@@ -67,3 +67,18 @@ fn unknown_update_markers_never_authorize_recovery() {
     assert_eq!(fs::read(&marker).unwrap(), b"../outside.update");
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn interruption_while_writing_the_plan_does_not_block_later_updates() {
+    for (leftover, recovered) in [("publishing-v1.1.2.3.tmp", true), ("publishing-v1.tmp", false), ("publishing-v1.1.2.x.tmp", false), ("other.1.2.3.tmp", false)] {
+        let (dir, targets) = setup();
+        let mut lock = Installation::begin(&dir, &targets).unwrap();
+        let entries: Vec<_> = targets.iter().map(|live| Entry::stage(&lock, live.clone(), b"new").unwrap()).collect();
+        fs::write(lock.work.join(leftover), b"[").unwrap();
+        drop(entries);
+        lock.interrupted = true;
+        drop(lock);
+        assert_eq!(Installation::begin(&dir, &targets).is_ok(), recovered, "{leftover}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

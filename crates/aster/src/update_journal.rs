@@ -26,6 +26,10 @@ fn generated(name: &str, suffix: &str) -> bool {
         .is_some_and(|id| id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit()))
 }
 
+fn unpublished(name: &str) -> bool {
+    name == "operation" || generated(name, ".new") || aster_platform::atomic_file::is_temp(name, "publishing-v1")
+}
+
 fn digest(path: &Path) -> io::Result<Option<[u8; 32]>> {
     if vacant(path) { return Ok(None); }
     if !path.symlink_metadata()?.is_file() { return Err(ambiguous(path)); }
@@ -75,7 +79,7 @@ fn verify_and_repair(work: &Path, targets: &[PathBuf]) -> io::Result<()> {
     if !committed && vacant(&publishing) {
         for entry in fs::read_dir(work)? {
             let path = entry?.path();
-            if !path.symlink_metadata()?.is_file() || !(path == work.join("operation") || generated(&name(&path)?, ".new")) {
+            if !path.symlink_metadata()?.is_file() || !unpublished(&name(&path)?) {
                 return Err(ambiguous(work));
             }
         }
