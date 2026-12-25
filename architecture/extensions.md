@@ -37,6 +37,7 @@
 | Aster → расширение | `initialize` | Запрос `{version, language}`, ответ `{}` |
 | Aster → расширение | `command/run` | Уведомление `{id, pane: {title, cwd}}`, неизвестная папка передаётся как `null` |
 | Aster → расширение | `profiles/list` | Запрос без параметров, ответ `[{name, command, args, cwd, icon}]` |
+| Aster → расширение | `pane/output` | Уведомление `{pane, text, dropped}` с очищенным выводом панели, только с правом `pane.output` |
 | Aster → расширение | `shutdown` | Уведомление без параметров, после которого Aster закрывает stdin |
 | Расширение → Aster | `pane/write` | `{text}` передаёт ввод в активную панель |
 | Расширение → Aster | `notify` | `{text}` показывает уведомление |
