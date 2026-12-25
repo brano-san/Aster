@@ -520,8 +520,7 @@ impl App {
             if button == MouseButton::Left { self.focus_pane(pane); }
             return;
         }
-        if self.broadcast.is_some() && y >= rect.bottom() - view::hint_height(self.ui())
-            && self.broadcast_live(pane) && self.tabs.get(self.active).is_some_and(|tab| tab.root.contains(pane)) {
+        if self.broadcast_hint(pane) && y >= rect.bottom() - view::hint_height(self.ui()) {
             self.broadcast = None;
             self.dirty = true;
             return;

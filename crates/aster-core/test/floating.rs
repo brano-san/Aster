@@ -259,3 +259,22 @@ fn a_paste_cancel_button_below_the_floating_pane_is_out_of_reach() {
     left_press(&mut a, x, y);
     assert!(a.panes[&covered].paste_progress.is_empty());
 }
+
+#[test]
+fn a_click_where_the_broadcast_hint_is_hidden_keeps_the_broadcast() {
+    let (mut a, mut gfx) = crate::support::first_frame();
+    a.run(Action::SplitRight);
+    a.run(Action::BroadcastToTab);
+    a.run(Action::ToggleFloating);
+    a.frame(&mut gfx, false);
+    let (x, y) = (a.chrome.content.x + 20.0, a.chrome.content.bottom() - 4.0);
+    let pane = a.pane_at(x, y).unwrap().0;
+    assert_ne!(Some(pane), a.visible_floating());
+    left_press(&mut a, x, y);
+    assert!(a.broadcast.is_some());
+    assert_eq!(a.visible_floating(), None);
+    assert_eq!(a.focused_pane(), Some(pane));
+    a.frame(&mut gfx, false);
+    left_press(&mut a, x, y);
+    assert!(a.broadcast.is_none());
+}
