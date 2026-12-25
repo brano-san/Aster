@@ -98,3 +98,23 @@ fn a_reported_network_or_device_path_is_not_examined() {
         assert!(requests(&mut a).is_empty(), "{report}");
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn folders_of_local_linux_systems_are_examined_unless_another_host_reports_them() {
+    let (mut a, pane) = app(true);
+    a.set_local_hostname(Some("here".into()));
+    let report = |a: &mut App, text: &str| {
+        a.terminal(pane).unwrap().lock().feed(format!("\x1b]{text}\x07").as_bytes());
+        a.woken();
+        requests(a).into_iter().map(|request| request.0).collect::<Vec<_>>()
+    };
+    for path in [r"\\wsl.localhost\Ubuntu\work", r"\\WSL$\Ubuntu\work", "//wsl.localhost/Ubuntu/work", r"\/Wsl.LocalHost/Ubuntu\work"] {
+        assert_eq!(report(&mut a, &format!("9;9;{path}")), [path]);
+    }
+    assert_eq!(report(&mut a, "7;file:////wsl$/Ubuntu/work"), ["//wsl$/Ubuntu/work"]);
+    assert!(report(&mut a, "7;file://server//wsl$/Ubuntu/other").is_empty());
+    for path in [r"\\wsl.localhost.example\share", r"\\wsl$x\share", r"\\srv\wsl$", r"\\\wsl$\Ubuntu", r"\\?\UNC\wsl.localhost\Ubuntu", r"\\.\wsl$\Ubuntu", r"\\wsl.localhost@80\Ubuntu"] {
+        assert!(report(&mut a, &format!("9;9;{path}")).is_empty(), "{path}");
+    }
+}

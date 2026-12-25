@@ -28,7 +28,10 @@ pub fn parse_branch(head: &str) -> Option<String> {
 }
 
 pub(crate) fn is_network_path(path: &str) -> bool {
-    cfg!(windows) && path.bytes().take_while(|b| matches!(b, b'/' | b'\\')).count() >= 2
+    let separator = ['/', '\\'];
+    let Some(share) = path.strip_prefix(separator).and_then(|path| path.strip_prefix(separator)) else { return false };
+    let server = share.split(separator).next().unwrap_or_default();
+    cfg!(windows) && !["wsl.localhost", "wsl$"].iter().any(|local| server.eq_ignore_ascii_case(local))
 }
 
 impl App {

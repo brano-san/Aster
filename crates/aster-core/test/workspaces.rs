@@ -163,6 +163,18 @@ fn first_workspace_folder_on_a_network_share_is_kept_without_examining_it() {
     assert_eq!(a.workspace_info.root.as_deref(), Some(r"\\srv\share"));
 }
 
+#[cfg(windows)]
+#[test]
+fn first_workspace_folder_inside_a_local_linux_system_is_examined() {
+    let mut a = app();
+    a.open_default_tab();
+    let pane = a.focused_pane().unwrap();
+    a.take_effects();
+    a.terminal(pane).unwrap().lock().feed(b"\x1b]9;9;\\\\wsl.localhost\\Ubuntu\\work\x07");
+    a.poll_new_workspace_folders();
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::WorkspaceRoot(_, dir) if dir == r"\\wsl.localhost\Ubuntu\work")));
+}
+
 #[test]
 fn workspace_offer_records_acceptance_and_expiry_but_survives_other_toasts() {
     let mut a = app();
