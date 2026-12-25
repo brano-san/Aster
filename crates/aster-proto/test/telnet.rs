@@ -303,3 +303,15 @@ fn owned_escape_keeps_plain_storage_and_doubles_each_iac() {
     assert_eq!(Telnet::escape_owned(vec![255, 0, 255]), [255, 255, 0, 255, 255]);
     assert!(Telnet::escape_owned(Vec::new()).is_empty());
 }
+
+#[test]
+fn a_nul_after_cr_is_removed_across_chunks() {
+    let received = |chunks: &[&[u8]]| {
+        let mut telnet = connection();
+        chunks.iter().flat_map(|chunk| telnet.receive(chunk)).flat_map(|event| match event { TelnetEvent::Data(data) => data, _ => Vec::new() }).collect::<Vec<_>>()
+    };
+    assert_eq!(received(&[b"a\r\0b\r\0\r\0\0c\0\r\n"]), b"a\rb\r\r\0c\0\r\n");
+    assert_eq!(received(&[b"a\r", b"\0b\r", b"", b"\0"]), b"a\rb\r");
+    assert_eq!(received(&[b"a\r", &[255, 241], b"\0b"]), b"a\rb");
+    assert_eq!(received(&[b"\r\xff\xff\0"]), b"\r\xff\0");
+}

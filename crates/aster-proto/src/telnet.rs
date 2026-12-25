@@ -28,6 +28,7 @@ pub struct Telnet {
     local: [Option<bool>; 256],
     state: ParseState,
     subnegotiation: Vec<u8>,
+    after_cr: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -59,6 +60,7 @@ impl Telnet {
             local: [None; 256],
             state: ParseState::Data,
             subnegotiation: Vec::new(),
+            after_cr: false,
         }
     }
 
@@ -88,7 +90,7 @@ impl Telnet {
         while i < bytes.len() {
             if matches!(self.state, ParseState::Data) {
                 let run = bytes[i..].iter().position(|&b| b == IAC).unwrap_or(bytes.len() - i);
-                data.extend_from_slice(&bytes[i..i + run]);
+                self.append_text(&bytes[i..i + run], &mut data);
                 i += run;
                 if i < bytes.len() {
                     self.state = ParseState::Command;
@@ -103,6 +105,7 @@ impl Telnet {
                 ParseState::Command => {
                     if byte == IAC {
                         data.push(IAC);
+                        self.after_cr = false;
                         self.state = ParseState::Data;
                         continue;
                     }
@@ -172,6 +175,17 @@ impl Telnet {
             }
         }
         escaped
+    }
+
+    fn append_text(&mut self, text: &[u8], data: &mut Vec<u8>) {
+        let Some(&last) = text.last() else { return };
+        let mut rest = if self.after_cr { text.strip_prefix(&[0]).unwrap_or(text) } else { text };
+        while let Some(at) = rest.windows(2).position(|pair| pair == [b'\r', 0]) {
+            data.extend_from_slice(&rest[..=at]);
+            rest = &rest[at + 2..];
+        }
+        data.extend_from_slice(rest);
+        self.after_cr = last == b'\r';
     }
 
     fn append_subnegotiation(&mut self, byte: u8) {
