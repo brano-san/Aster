@@ -90,7 +90,7 @@ fn cancelled_spawn_kills_and_waits_on_separate_workers() {
     };
     let terminal = Arc::new(aster_vt::FairMutex::new(Terminal::new(Size::new(80, 5), Default::default(), Arc::new(|_| {}))));
     drop(Ready {
-        key: (1, 1), terminal, clear: false, replay: None, size: (80, 5), notice: None, result: Some(Ok(spawned)),
+        key: (1, 1), terminal, clear: false, replay: None, size: (80, 5), notice: None, missing_folder: None, result: Some(Ok(spawned)),
         cancelled: Arc::new(AtomicU8::new(CANCELLED)), cleanup: spawns.cleanup.clone(), closing: spawns.closing.clone(),
     });
     drop(spawns);
@@ -254,7 +254,7 @@ fn blocked_cancelled_wait_does_not_hold_neighboring_closes() {
     };
     let terminal = Arc::new(aster_vt::FairMutex::new(Terminal::new(Size::new(80, 5), Default::default(), Arc::new(|_| {}))));
     drop(Ready {
-        key: (1, 1), terminal, clear: false, replay: None, size: (80, 5), notice: None, result: Some(Ok(spawned)),
+        key: (1, 1), terminal, clear: false, replay: None, size: (80, 5), notice: None, missing_folder: None, result: Some(Ok(spawned)),
         cancelled: Arc::new(AtomicU8::new(CANCELLED)), cleanup: spawns.cleanup.clone(), closing: spawns.closing.clone(),
     });
     assert_eq!(order.recv_timeout(Duration::from_secs(5)).unwrap(), "waiting");
@@ -314,7 +314,7 @@ fn restart_between_managed_attach_and_claim_preserves_shell() {
     let layout = |app: &App| crate::restart::Layout(vec![(1, app.restart_panes(), app.session_checkpoint())], false);
     let old = revision.begin(layout(&app));
     let make = |resumed: bool, cancelled| Ready {
-        key, terminal: app.terminal(pane).unwrap().clone(), clear: false, size: (80, 5), notice: None,
+        key, terminal: app.terminal(pane).unwrap().clone(), clear: false, size: (80, 5), notice: None, missing_folder: None,
         replay: resumed.then(|| (Terminal::new(Size::new(80, 5), Default::default(), Arc::new(|_| {})), (80, 5))),
         result: Some(Ok(Spawned {
             pty: Box::new(Hosted(events.clone())), reader: Box::new(io::empty()), writer: Box::new(io::sink()), raw: None,
@@ -400,4 +400,13 @@ fn the_end_of_the_system_session_waits_for_the_queued_save() {
     let (refused, finished) = tracked(|| panic!());
     drop(refused);
     assert_eq!(finished.recv_timeout(Duration::from_secs(5)), Err(RecvTimeoutError::Disconnected));
+}
+
+#[test]
+fn only_a_folder_that_is_absent_is_reported_missing() {
+    let dir = crate::test_dir::TestDir::new("start-folder");
+    let gone = dir.join("gone");
+    assert_eq!(missing_folder(None), None);
+    assert_eq!(missing_folder(Some(dir.join(".").as_path())), None);
+    assert_eq!(missing_folder(Some(&gone)), Some(gone.to_string_lossy().into_owned()));
 }

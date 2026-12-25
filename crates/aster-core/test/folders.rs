@@ -310,3 +310,20 @@ fn inactive_closed_tab_resolves_ready_folder_before_serialization() {
     let crate::session::NodeState::Pane(p) = &restored.windows[0].workspaces[0].closed[0].root else { panic!() };
     assert_eq!(p.cwd.as_deref(), Some("resolved"));
 }
+
+#[test]
+fn a_missing_start_folder_is_told_only_when_the_user_named_it() {
+    let (mut a, _, _) = app();
+    let told = |a: &mut App, dir: &str| {
+        a.tab_toast = None;
+        a.start_folder_missing(a.focused_pane().unwrap(), dir);
+        a.tab_toast.is_some()
+    };
+    a.open_tab_at(Profile { cwd: Some("work".into()), ..Profile::new("local:c", "C", "c", &[]) }, None);
+    assert!(told(&mut a, "work"));
+    assert!(!told(&mut a, "home"), "the fallback of the profile was not chosen by the user");
+    a.open_tab_at(Profile::new("local:c", "C", "c", &[]), Some("inherited".into()));
+    assert!(!told(&mut a, "inherited"));
+    a.open_folder("asked".into());
+    assert!(told(&mut a, "asked"));
+}

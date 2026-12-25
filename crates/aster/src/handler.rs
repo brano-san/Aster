@@ -445,11 +445,7 @@ fn serve_request(app: &mut App, request: crate::cli::Request) -> bool {
         Command::Hidden | Command::InstallationQuit => return true,
         Command::RecordVtFixture => app.open_fixture_recording_tab(),
         Command::View { path } => app.request_file_view(path.into()),
-        Command::Open { dir } => {
-            if let Some(profile) = app.default_profile() {
-                app.open_tab_at(profile, Some(dir));
-            }
-        }
+        Command::Open { dir } => app.open_folder(dir),
         Command::Run { command, dir, pause } => app.run_task(&command, dir.or(request.cwd), pause),
         Command::DelegatedConsole { token } => app.open_delegated_console(token),
         Command::Profile { name } => {
@@ -3080,6 +3076,7 @@ impl<P: Platform> Handler<P> {
                     ready.terminal.lock().set_image_shell_pid(spawned.pty.pid());
                     let hosted = spawned.pty.host_session_id();
                     if !reattached { state.app.set_pane_host_id(pane, hosted); }
+                    if let Some(dir) = ready.missing_folder.take() { state.app.start_folder_missing(pane, &dir); }
                     let mut repaint_at = None;
                     if let Some((replay, size)) = ready.replay.take() {
                         if replay.mode().contains(aster_vt::TermMode::ALT_SCREEN) { repaint_at = Some(size); }

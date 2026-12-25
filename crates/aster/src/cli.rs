@@ -192,7 +192,7 @@ fn parse_command(args: &[String], cwd: Option<&Path>) -> Parsed {
         }
         Some("open") => match args.len() {
             1 => Parsed::Request(Command::Open { dir: absolute(".") }),
-            2 => Parsed::Request(Command::Open { dir: absolute(&args[1]) }),
+            2 => Parsed::Request(Command::Open { dir: containing_folder(absolute(&args[1])) }),
             _ => Parsed::Error("open takes one folder".into()),
         },
         Some("run" | "-e" | "--") => parse_run(args, None),
@@ -218,8 +218,16 @@ fn parse_command(args: &[String], cwd: Option<&Path>) -> Parsed {
             _ => Parsed::Error("invalid Aster URL".into()),
         },
         Some(flag) if flag.starts_with('-') => Parsed::Error(format!("unknown option {flag}")),
-        Some(dir) if args.len() == 1 => Parsed::Request(Command::Open { dir: absolute(dir) }),
+        Some(dir) if args.len() == 1 => Parsed::Request(Command::Open { dir: containing_folder(absolute(dir)) }),
         Some(word) => Parsed::Error(format!("unknown command {word}")),
+    }
+}
+
+fn containing_folder(path: String) -> String {
+    let target = Path::new(&path);
+    match target.parent().filter(|_| target.is_file()) {
+        Some(folder) => folder.to_string_lossy().into_owned(),
+        None => path,
     }
 }
 

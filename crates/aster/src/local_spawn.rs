@@ -38,6 +38,7 @@ pub struct Ready {
     pub replay: Option<(Terminal, (u16, u16))>,
     pub size: (u16, u16),
     pub notice: Option<String>,
+    pub missing_folder: Option<String>,
     result: Option<Result<Spawned, PlatformError>>,
     cancelled: Arc<AtomicU8>,
     cleanup: Sender<Job>,
@@ -121,6 +122,10 @@ pub fn tracked(job: impl FnOnce() + Send + 'static) -> (impl FnOnce() + Send + '
         job();
         drop(running);
     }, finished)
+}
+
+fn missing_folder(dir: Option<&std::path::Path>) -> Option<String> {
+    dir.filter(|dir| !dir.is_dir()).map(|dir| dir.to_string_lossy().into_owned())
 }
 
 pub struct LocalSpawns {
@@ -322,6 +327,7 @@ impl LocalSpawns {
                 return;
             }
             let size = (request.cols, request.rows);
+            let attached = delegation.is_some();
             let mut replay = None;
             let mut notice = None;
             let direct = || crate::stream::Prepared::spawn(stream.as_ref(), || P::spawn(&request));
@@ -364,7 +370,8 @@ impl LocalSpawns {
             } else {
                 direct()
             };
-            let ready = Ready { key, terminal, clear, replay, size, notice, result: Some(result), cancelled, cleanup, closing };
+            let missing_folder = if attached || replay.is_some() { None } else { missing_folder(request.cwd.as_deref()) };
+            let ready = Ready { key, terminal, clear, replay, size, notice, missing_folder, result: Some(result), cancelled, cleanup, closing };
             if sender.send(ready).is_ok() {
                 wake();
             }

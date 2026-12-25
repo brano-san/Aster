@@ -4,6 +4,8 @@ use crate::profile::Profile;
 use std::cell::RefCell;
 use std::sync::{Arc, OnceLock, Weak, atomic::{AtomicBool, AtomicU64, Ordering}};
 
+const MISSING_FOLDER_TOAST: std::time::Duration = std::time::Duration::from_secs(8);
+
 pub type Queue = Arc<dyn Fn(Work) + Send + Sync>;
 pub type DeferredText = Box<dyn FnOnce() -> Option<String> + Send>;
 pub type ClipboardQueue = Arc<dyn Fn(DeferredText) + Send + Sync>;
@@ -75,6 +77,7 @@ pub(crate) struct Folder {
     next: Option<std::time::Instant>,
     pub(crate) due: Option<std::time::Instant>,
     pub(crate) inherited: Option<Lookup>,
+    pub(crate) named: bool,
     copy: Option<Lookup>,
 }
 
@@ -150,6 +153,19 @@ impl App {
         let lookup = if profile.is_local() { self.folder_lookup(id) } else { None };
         let fallback = if lookup.is_some() { source.terminal.lock().cwd().map(str::to_owned) } else { source.known_folder() };
         (fallback, lookup)
+    }
+
+    pub fn open_folder(&mut self, dir: String) {
+        let Some(profile) = self.default_profile() else { return };
+        self.open_tab_at(profile, Some(dir));
+        if let Some(pane) = self.focused_pane().and_then(|id| self.panes.get_mut(&id)) { pane.folder.named = true; }
+    }
+
+    pub fn start_folder_missing(&mut self, pane: PaneId, dir: &str) {
+        let Some(p) = self.panes.get(&pane) else { return };
+        if p.folder.named || p.profile.cwd.as_deref() == Some(dir) {
+            self.toast(crate::i18n::tf("Folder not found: {path}. The shell started in another folder.", &[("path", dir)]), MISSING_FOLDER_TOAST);
+        }
     }
 
     pub(crate) fn copy_current_folder(&mut self) {

@@ -28,6 +28,7 @@
 "Changes to settings are not saved until the file is fixed." = "Изменения настроек не сохраняются, пока файл не исправлен."
 "Settings were not saved" = "Настройки не сохранены"
 "Open the config file" = "Открыть файл настроек"
+"Folder not found: {path}. The shell started in another folder." = "Папка не найдена: {path}. Оболочка запущена в другой папке."
 "The config file changed on disk" = "Файл настроек изменился на диске"
 "config is encrypted" = "Файл настроек зашифрован"
 "could not decrypt config" = "Не удалось расшифровать файл настроек"

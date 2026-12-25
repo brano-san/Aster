@@ -228,3 +228,14 @@ fn non_unicode_argument_returns_usage_error() {
     assert!(arguments(["aster".into(), "view".into(), invalid.clone()]).is_err());
     assert_eq!(arguments([invalid, "view".into(), "данные 🌿".into()]).unwrap(), ["view", "данные 🌿"]);
 }
+
+#[test]
+fn opening_a_file_starts_in_its_folder() {
+    let dir = crate::test_dir::TestDir::new("open-file");
+    let file = dir.join("notes.txt");
+    std::fs::write(&file, "").unwrap();
+    let folder = file.parent().unwrap().to_string_lossy().into_owned();
+    for args in [vec!["open".to_owned(), file.to_string_lossy().into_owned()], vec![file.to_string_lossy().into_owned()]] {
+        assert_eq!(parse(&args, None), Parsed::Request(Command::Open { dir: folder.clone() }));
+    }
+}
