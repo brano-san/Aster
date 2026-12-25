@@ -307,6 +307,7 @@ fn tokenize(text: &str) -> Vec<String> {
     let mut has_token = false;
     for c in text.chars() {
         match c {
+            '#' if !quoted && !has_token => break,
             '"' => {
                 quoted = !quoted;
                 has_token = true;
@@ -443,8 +444,8 @@ fn apply(entry: &mut HostEntry, key: &str, value: &str, home: &Path) {
             let order = yes_no(first.as_deref()).map(|yes| if yes { vec!["zlib@openssh.com".into(), "zlib".into(), "none".into()] } else { vec!["none".into()] });
             set_once(&mut entry.algorithms.compression, order);
         }
-        "proxyjump" => set_once(&mut entry.proxy_jump, (!tokens.is_empty()).then(|| tokens.concat())),
-        "proxycommand" => {
+        "proxyjump" if entry.proxy_command.is_none() => set_once(&mut entry.proxy_jump, (!tokens.is_empty()).then(|| tokens.concat())),
+        "proxycommand" if entry.proxy_jump.is_none() => {
             if !value.is_empty() {
                 set_once(&mut entry.proxy_command, Some(value.to_string()));
             }
@@ -478,7 +479,23 @@ pub(crate) fn expand_home(token: &str, home: &Path) -> PathBuf {
 }
 
 fn seconds_to_ms(value: Option<&str>) -> Option<u64> {
-    value?.parse::<u64>().ok()?.checked_mul(1000)
+    let mut rest = value.filter(|text| !text.is_empty())?;
+    let mut total = 0u64;
+    while !rest.is_empty() {
+        let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+        let mut tail = rest[end..].chars();
+        let unit = match tail.next().map(|c| c.to_ascii_lowercase()) {
+            None | Some('s') => 1,
+            Some('m') => 60,
+            Some('h') => 60 * 60,
+            Some('d') => 24 * 60 * 60,
+            Some('w') => 7 * 24 * 60 * 60,
+            Some(_) => return None,
+        };
+        total = total.checked_add(rest[..end].parse::<u64>().ok()?.checked_mul(unit)?)?;
+        rest = tail.as_str();
+    }
+    total.checked_mul(1000)
 }
 
 fn names(value: Option<&str>) -> Option<Vec<String>> {

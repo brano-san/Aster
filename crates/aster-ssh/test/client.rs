@@ -261,11 +261,27 @@ fn the_host_key_question_outlives_the_ready_timeout() {
     }
 }
 
+#[test]
+fn a_zero_ready_timeout_means_no_deadline() {
+    let (port, _server_port) = serve();
+    for from_file in [true, false] {
+        let dir = temp_ssh_dir();
+        std::fs::write(dir.join("config"), if from_file { "ConnectTimeout 0\n" } else { "" }).unwrap();
+        let mut req = request(format!("ann@127.0.0.1:{port}"), dir);
+        req.verify_host_keys = false;
+        if !from_file { req.profile.ready_timeout_ms = Some(0); }
+        let mut pane = Pane { conn: start(req), seen: String::new() };
+        pane.wait_for("password: ");
+        pane.send("secret\r");
+        pane.wait_for("welcome");
+    }
+}
+
 #[tokio::test]
 async fn the_handshake_deadline_counts_only_the_time_without_a_question() {
     let asking = tokio::sync::watch::Sender::new(false);
     let started = tokio::time::Instant::now();
-    let deadline = tokio::spawn(handshake_deadline(Duration::from_millis(300), asking.subscribe()));
+    let deadline = tokio::spawn(handshake_deadline(Some(Duration::from_millis(300)), asking.subscribe()));
     tokio::time::sleep(Duration::from_millis(100)).await;
     asking.send_replace(true);
     tokio::time::sleep(Duration::from_millis(500)).await;

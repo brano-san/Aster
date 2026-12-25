@@ -31,7 +31,7 @@ fn basic_host_fields() {
     assert_eq!(e.user.as_deref(), Some("root"));
     assert_eq!(e.port, Some(2222));
     assert_eq!(e.proxy_jump.as_deref(), Some("jump"));
-    assert_eq!(e.proxy_command.as_deref(), Some("nc %h %p"));
+    assert_eq!(e.proxy_command, None);
 }
 
 #[test]
@@ -74,6 +74,36 @@ fn first_value_wins() {
     let entries = run("Host a\n  User one\n  User two\n  Port 1\n  Port 2\n", &[]);
     assert_eq!(entries[0].user.as_deref(), Some("one"));
     assert_eq!(entries[0].port, Some(1));
+}
+
+#[test]
+fn a_comment_after_a_value_is_not_a_part_of_it() {
+    let entries = run("Host foo # office box\n  ProxyJump a # via a\n  LocalForward 8080 localhost:80 # web\n  User \"a #b\"\n  IdentityFile key#1\nHost bar\n  ProxyCommand run %h # kept\n", &[]);
+    assert_eq!(aliases(&entries), ["foo", "bar"]);
+    assert_eq!(entries[0].proxy_jump.as_deref(), Some("a"));
+    assert_eq!(entries[0].local_forwards, ["8080 localhost:80"]);
+    assert_eq!(entries[0].user.as_deref(), Some("a #b"));
+    assert_eq!(entries[0].identity_files, ["key#1"]);
+    assert_eq!(entries[1].proxy_command.as_deref(), Some("run %h # kept"));
+}
+
+#[test]
+fn time_values_accept_units() {
+    for (text, ms) in [("0", Some(0)), ("45", Some(45_000)), ("1m", Some(60_000)), ("1H30m5", Some(5_405_000)), ("2d", Some(172_800_000)), ("1w", Some(604_800_000)), ("none", None), ("m", None), ("5x", None)] {
+        assert_eq!(run(&format!("Host a\n  ServerAliveInterval {text}\n"), &[])[0].keepalive_ms, ms, "{text}");
+    }
+}
+
+#[test]
+fn the_first_of_proxy_command_and_proxy_jump_wins() {
+    let proxy = |text: &str| {
+        let entry = run(text, &[]).remove(0);
+        (entry.proxy_command, entry.proxy_jump)
+    };
+    assert_eq!(proxy("Host a\n  ProxyCommand run\nHost *\n  ProxyJump hop\n"), (Some("run".into()), None));
+    assert_eq!(proxy("Host a\n  ProxyJump hop\nHost *\n  ProxyCommand run\n"), (None, Some("hop".into())));
+    assert_eq!(proxy("Host a\n  ProxyCommand none\nHost *\n  ProxyJump hop\n"), (Some("none".into()), None));
+    assert_eq!(proxy("Host a\n  ProxyJump none\nHost *\n  ProxyCommand run\n"), (None, Some("none".into())));
 }
 
 #[test]

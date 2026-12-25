@@ -502,7 +502,7 @@ async fn session(req: &Request, console: &Shared, replies: crossbeam_channel::Se
     }
     let mut forwards = conn.forwards.statuses.clone();
     let _x11 = if dest.x11 {
-        request_x11(&mut channel, &conn.incoming.x11, req, dest.ready_timeout_ms, console).await?
+        request_x11(&mut channel, &conn.incoming.x11, req, dest.reply_limit(), console).await?
     } else {
         None
     };
@@ -753,7 +753,7 @@ async fn files_session(conn: &Conn, con: &mut Console, mut files: FileChannel<'_
     Ok(code)
 }
 
-async fn request_x11(channel: &mut russh::Channel<client::Msg>, grants: &crate::x11::Grants, req: &Request, timeout_ms: u64, console: &Shared) -> Result<Option<Arc<crate::x11::X11>>, SessionError> {
+async fn request_x11(channel: &mut russh::Channel<client::Msg>, grants: &crate::x11::Grants, req: &Request, timeout: Duration, console: &Shared) -> Result<Option<Arc<crate::x11::X11>>, SessionError> {
     let (display, home) = (req.x11_display.clone(), req.home.clone());
     let grant = match crate::file_work::run(move || crate::x11::X11::prepare(&display, &home)).await? {
         Ok(grant) => Arc::new(grant),
@@ -775,7 +775,7 @@ async fn request_x11(channel: &mut russh::Channel<client::Msg>, grants: &crate::
             }
         }
     };
-    if tokio::time::timeout(Duration::from_millis(timeout_ms), reply).await.map_err(|_| Diagnostic::X11Timeout).and_then(|r| r).map_err(|e| SessionError::Transport(diagnostic(&e)))? {
+    if tokio::time::timeout(timeout, reply).await.map_err(|_| Diagnostic::X11Timeout).and_then(|r| r).map_err(|e| SessionError::Transport(diagnostic(&e)))? {
         console.lock().await.note(&diagnostic(&Diagnostic::X11Enabled));
         Ok(Some(grant))
     } else {
@@ -860,7 +860,7 @@ fn open<'a>(dest: Destination, req: &'a Request, console: &'a Shared, factory: O
         let mut handle = tokio::select! {
             biased;
             result = handshake => result?,
-            () = handshake_deadline(Duration::from_millis(dest.ready_timeout_ms), asking) => {
+            () = handshake_deadline(dest.handshake_limit(), asking) => {
                 return Err(SessionError::Transport(format!("SSH handshake with {}:{} timed out after {} ms", dest.host, dest.port, dest.ready_timeout_ms)));
             }
         };
@@ -869,7 +869,7 @@ fn open<'a>(dest: Destination, req: &'a Request, console: &'a Shared, factory: O
         console.lock().await.finish_interactive();
         auth?;
         let (forwards, mut worker) = ForwardWorker::new();
-        let conn = Conn::new(handle, jump, incoming, forwards, Duration::from_millis(dest.ready_timeout_ms));
+        let conn = Conn::new(handle, jump, incoming, forwards, dest.reply_limit());
         if primary {
             start_forwards(&conn, &mut worker, &dest, console).await;
         }
@@ -878,7 +878,8 @@ fn open<'a>(dest: Destination, req: &'a Request, console: &'a Shared, factory: O
     })
 }
 
-async fn handshake_deadline(mut left: Duration, mut asking: tokio::sync::watch::Receiver<bool>) {
+async fn handshake_deadline(limit: Option<Duration>, mut asking: tokio::sync::watch::Receiver<bool>) {
+    let Some(mut left) = limit else { return std::future::pending().await };
     loop {
         let started = tokio::time::Instant::now();
         tokio::select! {

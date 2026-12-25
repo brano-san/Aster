@@ -1,6 +1,7 @@
 use crate::config;
 use aster_proto::ssh::{AlgorithmOptions, Algorithms, SshAuth, SshOptions, SshProxy};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Destination {
@@ -126,7 +127,7 @@ fn resolved((user, name, port): (Option<String>, String, Option<u16>), entry: co
         explicit_identities,
         keepalive_ms: profile.keepalive_ms.or(entry.keepalive_ms).unwrap_or(5000),
         keepalive_count: profile.keepalive_count.or(entry.keepalive_count).unwrap_or(10),
-        ready_timeout_ms: profile.ready_timeout_ms.or(entry.ready_timeout_ms).unwrap_or(20000),
+        ready_timeout_ms: profile.ready_timeout_ms.or(entry.ready_timeout_ms).unwrap_or(READY_TIMEOUT_MS),
         skip_banner: profile.skip_banner.or(entry.skip_banner).unwrap_or(false),
         term: profile.term.clone().or(entry.term).unwrap_or_else(|| if default_term.is_empty() { "xterm-256color" } else { default_term }.to_owned()),
         send_env: entry.send_env,
@@ -175,7 +176,17 @@ fn proxy_argument(value: &str) -> Option<&str> {
     (!value.is_empty() && !value.starts_with('-') && value.chars().all(|c| c.is_alphanumeric() || ".-_:@+".contains(c))).then_some(value)
 }
 
+const READY_TIMEOUT_MS: u64 = 20_000;
+
 impl Destination {
+    pub(crate) fn handshake_limit(&self) -> Option<Duration> {
+        (self.ready_timeout_ms != 0).then(|| Duration::from_millis(self.ready_timeout_ms))
+    }
+
+    pub(crate) fn reply_limit(&self) -> Duration {
+        self.handshake_limit().unwrap_or(Duration::from_millis(READY_TIMEOUT_MS))
+    }
+
     pub(crate) fn checked_proxy_command(&self) -> Result<Option<String>, &'static str> {
         self.proxy_command.as_ref().map(|_| self.proxy_command_line().ok_or("invalid proxy command argument")).transpose()
     }
