@@ -19,7 +19,7 @@ fn resources_open_off_thread_in_submission_order() {
 
 #[test]
 fn file_types_that_run_programs_are_recognized() {
-    for name in ["a.exe", "A.BAT", "a.cmd", "a.js", "a.vbs", "a.lnk", "a.url", "a.hta", "a.reg", "a.ps1", "a.msi", "a.py", "a.pyc", "a.jar", ".exe", "a.sh", "a.bash", "a.zsh", "a.RB", "a.rbw", "a.pl", "a.php", "a.tcl", "a.lua", "a.ahk", "a.au3", "a.R", "a.ps1xml", "a.psm1", "a.csx", "a.fsx", "a.application", "a.xll"] {
+    for name in ["a.exe", "A.BAT", "a.cmd", "a.js", "a.vbs", "a.lnk", "a.url", "a.hta", "a.reg", "a.ps1", "a.msi", "a.py", "a.pyc", "a.jar", "a.rdp", "a.wsb", "a.diagcfg", "a.diagpkg", ".exe", "a.sh", "a.bash", "a.zsh", "a.RB", "a.rbw", "a.pl", "a.php", "a.tcl", "a.lua", "a.ahk", "a.au3", "a.R", "a.ps1xml", "a.psm1", "a.csx", "a.fsx", "a.application", "a.xll"] {
         assert!(executable_type(std::path::Path::new(name)), "{name}");
     }
     for name in ["a", "a.txt", "a.html", "a.docx", "a.png", "a.json", "a.md", "a.csv", "a.svg", "a.toml", "a.rs", "a.exe.txt"] {

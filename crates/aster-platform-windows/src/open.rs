@@ -27,7 +27,7 @@ pub(super) fn enqueue(target: &str, done: Completion) {
 }
 
 const SCRIPTS: &str = ".py;.pyw;.pyc;.pyo;.pyz;.pyzw;.sh;.bash;.zsh;.fish;.ksh;.csh;.rb;.rbw;.pl;.php;.phar;.tcl;.tk;.lua;.ahk;.ah2;.au3;.r;.rscript;.jl;.groovy;.gvy;.csx;.fsx;.fsscript;.ps1xml;.psm1";
-const PROGRAMS: &str = ".jar;.jnlp;.application;.diagcab;.xll;.appx;.appxbundle;.msix;.msixbundle;.appinstaller";
+const PROGRAMS: &str = ".jar;.jnlp;.application;.diagcab;.xll;.appx;.appxbundle;.msix;.msixbundle;.appinstaller;.rdp;.wsb;.diagcfg;.diagpkg";
 
 fn extension(path: &std::path::Path) -> Option<String> {
     let name = path.file_name()?.to_string_lossy();
