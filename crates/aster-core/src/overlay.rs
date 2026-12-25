@@ -56,6 +56,18 @@ pub enum OverlayKind {
 }
 
 impl OverlayKind {
+    pub(crate) fn pane(self) -> Option<PaneId> {
+        match self {
+            Self::TypeSecret(pane) | Self::EnvSets(pane) | Self::FindFile(pane) | Self::PaneWindows(pane) | Self::CommandHistory(pane) | Self::Matches(pane)
+                | Self::SavedCommands(pane) | Self::CommandOutput(pane, _) | Self::PaneProfile(pane) | Self::SerialPort(pane) | Self::SerialSpeed(pane) | Self::SshPorts(pane) => Some(pane),
+            Self::Commands | Self::Parameters | Self::MacroConfirm | Self::TransferCollision(_) | Self::RenameSnippet | Self::DeleteSnippet | Self::Tabs | Self::SessionSearch
+                | Self::Sessions | Self::SessionActions | Self::KillSession | Self::OpenGroup | Self::CrashRecovery | Self::CrashReport | Self::Workspaces | Self::DeleteWorkspace
+                | Self::WorkspaceProfile | Self::WorkspaceColor | Self::ExtensionPermissions | Self::HttpsConflict | Self::WorkspaceName { .. } | Self::SnapshotName
+                | Self::AllWindowsSnapshotName | Self::SnippetName | Self::Profiles | Self::TabProfiles | Self::ProfileCreate | Self::ProfileTemplates | Self::ProfileIcons
+                | Self::Schemes | Self::ImportSchemes | Self::TerminalImport(_) | Self::TabColors | Self::SshKeys(_) => None,
+        }
+    }
+
     pub(crate) fn is_profile_picker(self) -> bool {
         matches!(self, Self::Profiles | Self::TabProfiles | Self::PaneProfile(_))
     }

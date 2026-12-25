@@ -1162,7 +1162,7 @@ impl App {
         }
         self.ssh_forward_form.take_if(|form| form.pane == pane);
         self.ssh_auth_paste.take_if(|(_, target, _, _)| *target == pane);
-        self.overlay.take_if(|overlay| overlay.kind == OverlayKind::SshPorts(pane));
+        self.overlay.take_if(|overlay| overlay.kind.pane() == Some(pane));
         if self.search.as_ref().is_some_and(|s| s.pane == pane) {
             self.close_search();
         }

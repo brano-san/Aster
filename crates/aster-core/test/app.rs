@@ -5221,3 +5221,19 @@ fn a_reconnecting_port_is_live_again() {
     a.exited(port, Some(1));
     assert!(!a.panes[&port].waiting_for_port);
 }
+
+#[test]
+fn a_closed_pane_takes_its_overlay_along() {
+    use crate::overlay::OverlayKind;
+    let (mut a, _) = app();
+    a.open_default_tab();
+    let other = a.focused_pane().unwrap();
+    a.run(Action::SplitRight);
+    let pane = a.focused_pane().unwrap();
+    for (kind, stays) in [(OverlayKind::SerialSpeed(pane), false), (OverlayKind::PaneProfile(pane), false), (OverlayKind::PaneProfile(other), true), (OverlayKind::Commands, true)] {
+        a.open_overlay(kind);
+        assert!(a.overlay.is_some());
+        a.forget_pane_refs(pane);
+        assert_eq!(a.overlay.take().is_some(), stays, "{kind:?}");
+    }
+}
