@@ -86,3 +86,27 @@ fn shutdown_waits_for_update_publication_or_rollback() {
         assert!(publication.begin().is_none());
     }
 }
+
+#[test]
+fn update_waits_for_the_startup_cleanup_of_another_process() {
+    let dir = crate::test_dir::TestDir::new("busy-update");
+    fs::write(dir.join("a"), b"before").unwrap();
+    let owner = Installation::begin(&dir, &[]).unwrap();
+    let cleanup = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        drop(owner);
+    });
+    swap(&dir, &[("a".into(), b"after".to_vec())]).unwrap();
+    cleanup.join().unwrap();
+    assert_eq!(fs::read(dir.join("a")).unwrap(), b"after");
+}
+
+#[test]
+fn update_reports_a_lock_that_stays_busy() {
+    let dir = crate::test_dir::TestDir::new("held-update");
+    let _owner = Installation::begin(&dir, &[]).unwrap();
+    let mut pauses = 0;
+    let result = wait_free(|| Installation::begin(&dir, &[]), |_| pauses += 1);
+    assert_eq!(result.err().unwrap().kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(pauses, 40);
+}

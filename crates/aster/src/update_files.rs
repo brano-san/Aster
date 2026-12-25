@@ -1,6 +1,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 #[path = "update_journal.rs"]
 mod journal;
@@ -51,6 +52,16 @@ impl Drop for Installation {
             tracing::warn!("update files retained at {}: {error}", self.work.display());
         }
     }
+}
+
+fn wait_free<T>(mut begin: impl FnMut() -> io::Result<T>, mut pause: impl FnMut(Duration)) -> io::Result<T> {
+    for _ in 0..40 {
+        match begin() {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => pause(Duration::from_millis(50)),
+            result => return result,
+        }
+    }
+    begin()
 }
 
 pub fn unique(dir: &Path, suffix: &str) -> io::Result<PathBuf> {
@@ -176,7 +187,7 @@ pub fn swap(dir: &Path, files: &[(String, Vec<u8>)]) -> Result<(), String> {
 fn swap_with(dir: &Path, files: &[(String, Vec<u8>)], retain: impl Fn(&Path, &Path) -> io::Result<()>) -> Result<(), String> {
     if files.iter().any(|(name, _)| Path::new(name).file_name() != Some(name.as_ref())) { return Err("invalid installation name".into()); }
     let targets: Vec<_> = files.iter().map(|(name, _)| dir.join(name)).collect();
-    let mut lock = Installation::begin(dir, &targets).map_err(|error| format!("{}: {error}", dir.join(".aster-update").display()))?;
+    let mut lock = wait_free(|| Installation::begin(dir, &targets), std::thread::sleep).map_err(|error| format!("{}: {error}", dir.join(".aster-update").display()))?;
     let mut staged = Vec::new();
     for (name, bytes) in files {
         staged.push(Entry::stage(&lock, dir.join(name), bytes).map_err(|e| format!("{name}: {e}"))?);
