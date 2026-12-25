@@ -73,3 +73,13 @@ fn a_shortcut_that_cannot_work_says_so_and_stays_out_of_the_program() {
     a.on_event(crate::input::Event::Key { key: Key::Enter, mods: Mods { ctrl: true, alt: true, ..Mods::NONE }, pressed: true });
     assert!(a.tab_toast.is_none() && a.tabs[a.active].zoomed.is_some());
 }
+
+#[test]
+fn stepping_through_a_stack_is_offered_only_in_a_stack() {
+    let mut a = app();
+    let steps = [Action::StackNext, Action::StackPrevious];
+    a.split_with(Side::Right, a.default_profile().unwrap());
+    assert!(steps.iter().all(|action| !a.applicable(action)));
+    a.run(Action::StackPanes);
+    assert!(steps.iter().all(|action| a.applicable(action)));
+}

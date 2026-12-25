@@ -63,8 +63,12 @@ impl App {
         self.step_stack(if up { -1 } else { 1 })
     }
 
+    pub(crate) fn stack_step(&self, delta: isize) -> Option<PaneId> {
+        self.tabs.get(self.active).and_then(|t| t.root.stack_neighbor(t.focus, delta))
+    }
+
     pub(crate) fn step_stack(&mut self, delta: isize) -> bool {
-        let Some(next) = self.tabs.get(self.active).and_then(|t| t.root.stack_neighbor(t.focus, delta)) else { return false };
+        let Some(next) = self.stack_step(delta) else { return false };
         self.focus_pane(next);
         true
     }
