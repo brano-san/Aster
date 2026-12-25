@@ -310,3 +310,9 @@ fn each_include_uses_its_own_version_before_merging() {
     assert!(c.terminal.bracketed_paste);
     assert!(IncludedFile::parse("broken", "version=-1").is_err());
 }
+
+#[test]
+fn scrollback_from_the_file_is_limited_like_in_the_window() {
+    assert_eq!(Config::parse("[terminal]\nscrollback-lines = 900000000").unwrap().terminal.scrollback_lines, 1_000_000);
+    assert_eq!(Config::parse("[terminal]\nscrollback-lines = 1500").unwrap().terminal.scrollback_lines, 1500);
+}

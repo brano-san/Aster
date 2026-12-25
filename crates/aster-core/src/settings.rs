@@ -410,10 +410,8 @@ impl SettingsPage {
             let rank = if let Some(entry) = self.profile_action(item) {
                 shortcut_rank(&entry.action, entry.name.as_deref(), self.keys_of(&entry.action), query)?
             } else {
-                {
-                    let action = &shortcut_actions()[item - SETTINGS.len()];
-                    shortcut_rank(action, None, self.keys_of(action), query)?
-                }
+                let action = &shortcut_actions()[item - SETTINGS.len()];
+                shortcut_rank(action, None, self.keys_of(action), query)?
             };
             return Some((rank, PAGES.iter().position(|page| *page == SHORTCUTS).unwrap()));
         } else if let Some(profile) = self.profile_at(item) {

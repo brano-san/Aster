@@ -836,28 +836,21 @@ impl Keymap {
         for (action, keys) in defaults_for(windows) {
             map.insert(action, keys.iter().filter_map(|k| parse_binding(k)).collect());
         }
-        let mut tabs = [
-            (Action::NextTab, Action::NextMruTab, parse_binding("Ctrl-Tab").unwrap(), false),
-            (Action::PreviousTab, Action::PreviousMruTab, parse_binding("Ctrl-Shift-Tab").unwrap(), false),
-        ];
-        let mut custom = BTreeMap::new();
-        for (id, keys) in overrides {
-            let Some(action) = Action::from_id(id) else { continue };
-            let bindings: Vec<_> = keys.iter().filter_map(|key| parse_binding(key)).collect();
-            for (_, _, binding, assigned) in &mut tabs {
-                *assigned |= bindings.contains(binding);
-            }
-            custom.insert(action, bindings);
-        }
-        for (linear, recent, binding, assigned) in tabs {
-            if mru_tabs || assigned {
+        if mru_tabs {
+            for (linear, recent, key) in [(Action::NextTab, Action::NextMruTab, "Ctrl-Tab"), (Action::PreviousTab, Action::PreviousMruTab, "Ctrl-Shift-Tab")] {
+                let binding = parse_binding(key).unwrap();
                 map.entry(linear).or_default().retain(|b| *b != binding);
-            }
-            if mru_tabs && !assigned {
                 map.entry(recent).or_default().push(binding);
             }
         }
-        for action in custom.keys() { map.remove(action); }
+        let mut custom = BTreeMap::new();
+        for (id, keys) in overrides {
+            let Some(action) = Action::from_id(id) else { continue };
+            map.remove(&action);
+            custom.insert(action, keys.iter().filter_map(|key| parse_binding(key)).collect::<Vec<_>>());
+        }
+        let assigned: std::collections::HashSet<_> = custom.values().flatten().collect();
+        for bindings in map.values_mut() { bindings.retain(|binding| !assigned.contains(binding)); }
         let bindings = custom.into_iter().chain(map).flat_map(|(a, bs)| bs.into_iter().map(move |b| (b, a.clone()))).collect();
         Self { bindings, ..Self::default() }
     }
@@ -890,6 +883,11 @@ impl Keymap {
 
     pub fn is_pending(&self) -> bool {
         !self.pending.is_empty()
+    pub(crate) fn overlapping<'a>(&'a self, keys: &'a [Chord]) -> impl Iterator<Item = &'a (Binding, Action)> {
+        keys.first().into_iter().flat_map(|&first| self.candidates(first))
+            .filter(move |(binding, _)| binding != keys && (binding.starts_with(keys) || keys.starts_with(binding)))
+    }
+
     }
 
     pub fn pending(&self) -> &[Chord] {

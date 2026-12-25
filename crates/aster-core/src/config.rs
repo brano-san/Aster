@@ -946,6 +946,8 @@ fn format_error(text: &str, e: toml::de::Error) -> String {
     crate::i18n::tf("Line {line}, column {column}: {error}", &[("line", &line.to_string()), ("column", &column.to_string()), ("error", e.message())])
 }
 
+pub(crate) const MAX_SCROLLBACK_LINES: usize = 1_000_000;
+
 pub const SCHEMA_VERSION: u32 = crate::config_schema::CURRENT;
 
 impl Config {
@@ -1034,6 +1036,7 @@ impl Config {
         finite(&mut appearance.opacity, defaults.opacity, 0.2, 1.0);
         finite(&mut appearance.background_image_opacity, defaults.background_image_opacity, 0.0, 1.0);
         finite(&mut appearance.background_blur, defaults.background_blur, 0.0, 1.0);
+        terminal.scrollback_lines = terminal.scrollback_lines.min(MAX_SCROLLBACK_LINES);
         finite(&mut appearance.dock_fill, defaults.dock_fill, 0.1, 1.0);
         finite(&mut appearance.dock_space, defaults.dock_space, 0.1, 1.0);
         finite(&mut appearance.profile_sidebar_width, defaults.profile_sidebar_width, crate::profile_sidebar::MIN_WIDTH, crate::profile_sidebar::MAX_WIDTH);

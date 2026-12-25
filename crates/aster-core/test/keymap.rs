@@ -309,3 +309,22 @@ fn every_action_without_parameters_has_an_identifier_and_a_label() {
     let missing: Vec<_> = plain.into_iter().filter(|name| !named.contains(&format!("(Action::{name}, "))).collect();
     assert!(missing.is_empty(), "{missing:?}");
 }
+
+#[test]
+fn a_custom_binding_leaves_no_other_action_with_the_same_default() {
+    for windows in [true, false] {
+        for mru in [true, false] {
+            for (_, keys) in defaults_for(windows) {
+                for key in keys {
+                    let custom = BTreeMap::from([("macro.7".to_owned(), vec![(*key).to_owned()])]);
+                    let map = Keymap::for_platform(&custom, mru, windows);
+                    let binding = parse_binding(key).unwrap();
+                    assert_eq!(map.actions_for_binding(&binding).collect::<Vec<_>>(), [&Action::RunMacro(7)], "{key} windows={windows} mru={mru}");
+                }
+            }
+        }
+    }
+    let shared = BTreeMap::from([("new-window".to_owned(), vec!["Alt-Shift-K".to_owned()])]);
+    let map = Keymap::for_platform(&shared, false, false);
+    assert_eq!(map.bindings_of(&Action::PaneNavUp).count(), 0);
+}

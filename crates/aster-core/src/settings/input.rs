@@ -71,9 +71,16 @@ impl App {
             self.set_config(config);
             self.push_save_config();
         }
+        let mut notes = Vec::new();
+        if !taken.is_empty() { notes.push(tf("{shortcut} was taken from {actions}", &[("shortcut", &text), ("actions", &taken.join(", "))])); }
+        for (binding, owner) in self.keymap.overlapping(&chords) {
+            let (sequence, blocked, first, first_owner) = if binding.len() < chords.len() { (&chords, &action, binding, owner) } else { (binding, owner, &chords, &action) };
+            notes.push(tf("{sequence} ({blocked}) will not work because {shortcut} already runs {action}", &[
+                ("sequence", &format_binding(sequence)), ("blocked", &blocked.label()), ("shortcut", &format_binding(first)), ("action", &first_owner.label())]));
+        }
         if let Some(page) = self.settings.as_mut() {
             page.capture = None;
-            page.notice = (!taken.is_empty()).then(|| tf("{shortcut} was taken from {actions}", &[("shortcut", &text), ("actions", &taken.join(", "))]));
+            page.notice = (!notes.is_empty()).then(|| notes.join(". "));
         }
     }
 
@@ -133,7 +140,7 @@ impl App {
                     Some(Value::Float(f)) => f,
                     _ => return,
                 };
-                self.set_number(setting, now + step * delta as f64);
+                self.set_number(setting, ((now + step * delta as f64) / step).round() * step);
             }
             Control::Text | Control::Color | Control::StringList | Control::Table | Control::Font { .. } => self.begin_edit(),
             Control::Run { action: Action::CheckForUpdates, .. } if self.settings.as_ref().is_some_and(SettingsPage::application_page) => self.application_update(),
@@ -219,12 +226,12 @@ impl App {
     }
 
     fn set_number(&mut self, setting: &Setting, wanted: f64) {
-        let Some((min, max, step)) = setting.control.number() else { return };
+        let Some((min, max, _)) = setting.control.number() else { return };
         if !wanted.is_finite() { return; }
-        let snapped = ((wanted / step).round() * step).clamp(min, max);
+        let wanted = wanted.clamp(min, max);
         let value = match get(&self.config, setting.key) {
-            Some(Value::Integer(_)) => Value::Integer(snapped.round() as i64),
-            _ => Value::Float((snapped * 1000.0).round() / 1000.0),
+            Some(Value::Integer(_)) => Value::Integer(wanted.round() as i64),
+            _ => Value::Float((wanted * 1000.0).round() / 1000.0),
         };
         self.apply_setting(setting.key, value);
     }

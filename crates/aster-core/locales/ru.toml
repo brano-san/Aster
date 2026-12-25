@@ -988,6 +988,7 @@
 "Press Del again to delete {name}" = "Нажмите Del ещё раз, чтобы удалить {name}"
 "Detected profiles cannot be deleted; copy one with Enter instead" = "Найденные профили нельзя удалить; скопируйте профиль клавишей Enter"
 "Default quick connect provider" = "Провайдер быстрого подключения по умолчанию"
+"{sequence} ({blocked}) will not work because {shortcut} already runs {action}" = "{sequence} ({blocked}) не сработает: {shortcut} уже выполняет «{action}»"
 "Protocol used when an address has no prefix" = "Протокол для адресов без префикса"
 "Minimize window" = "Свернуть окно"
 "Maximize or restore window" = "Развернуть или восстановить окно"

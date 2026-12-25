@@ -3050,3 +3050,42 @@ fn an_open_profile_editor_keeps_its_page_until_it_is_finished() {
         assert!(a.tab_toast.is_some());
     }
 }
+
+#[test]
+fn a_captured_shortcut_names_the_ones_it_cannot_live_with() {
+    let mut a = app();
+    let mut config = a.config().clone();
+    config.hotkeys.insert("copy".into(), vec!["Ctrl-K C".into()]);
+    a.set_config(config);
+    let ctrl = Mods { ctrl: true, ..Mods::NONE };
+    let capture = |a: &mut App, chords: &[(Key, Mods)]| {
+        a.settings.as_mut().unwrap().capture = Some(Capture::new(Action::NewWindow, Target::Add));
+        for &(key, mods) in chords { a.capture_key(key, mods); }
+        a.expire_shortcut_capture(a.shortcut_capture_deadline().unwrap());
+        a.settings.as_ref().unwrap().notice.clone()
+    };
+    select_shortcut(&mut a, "new window");
+    let notice = capture(&mut a, &[(Key::Char('P'), ctrl_shift('P')), (Key::Char('X'), Mods::NONE)]).unwrap();
+    assert!(notice.contains("Ctrl-Shift-P X") && notice.contains("Show command selector"), "{notice}");
+    let notice = capture(&mut a, &[(Key::Char('K'), ctrl)]).unwrap();
+    assert!(notice.contains("Ctrl-K C") && notice.contains(&Action::Copy.label()), "{notice}");
+    assert_eq!(capture(&mut a, &[(Key::F(9), ctrl)]), None);
+}
+
+#[test]
+fn a_typed_number_is_kept_and_only_arrows_snap_to_the_step() {
+    let mut a = app();
+    a.run(Action::Settings);
+    for (setting, typed, stored) in [("terminal.scrollback-lines", "1500", 1500.0), ("terminal.scrollback-lines", "9000000", 1_000_000.0), ("appearance.opacity", "83%", 0.83), ("appearance.profile-sidebar-width", "301", 301.0)] {
+        let item = SETTINGS.iter().position(|s| s.key == setting).unwrap();
+        let page = a.settings.as_mut().unwrap();
+        page.show_page(PAGES.iter().position(|p| *p == SETTINGS[item].section).unwrap());
+        page.selected = page.shown.iter().position(|&i| i == item).unwrap();
+        a.write_setting(typed);
+        let value = get(a.config(), setting).unwrap();
+        let value = value.as_float().unwrap_or_else(|| value.as_integer().unwrap() as f64);
+        assert!((value - stored).abs() < 0.001, "{setting}: {value}");
+    }
+    key(&mut a, Key::Right);
+    assert_eq!(a.config().appearance.profile_sidebar_width, 320.0);
+}
