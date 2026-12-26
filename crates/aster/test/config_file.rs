@@ -745,6 +745,37 @@ fn a_change_given_up_while_it_waits_for_the_file_is_not_written() {
 }
 
 #[test]
+fn a_saved_document_does_not_wait_for_a_change_that_waits_for_the_file() {
+    let dir = ConfigDir::new("raw-while-waiting");
+    let path = dir.file();
+    let access = std::sync::Mutex::new(ConfigAccess::default());
+    let source = "version = 2\n\n[terminal]\nfont-size = 13.0\n";
+    fs::write(&path, source).unwrap();
+    let base = with_access(&access, |guard| guard.load(&path)).unwrap();
+    let mut edited = base.clone();
+    edited.terminal.font_size = 31.0;
+    for discarded in [false, true] {
+        fs::write(&path, "[").unwrap();
+        let mut writes = SettingsWrites::default();
+        let failure = writes.begin().save(&access, &path, &mut edited.clone(), "", base.clone()).unwrap_err();
+        writes.commit(writes.revision, Some(failure.to_string()));
+        fs::write(&path, source).unwrap();
+        let queued = writes.begin();
+        let guard = access.lock().unwrap();
+        std::thread::scope(|scope| {
+            let save = scope.spawn(|| queued.save(&access, &path, &mut edited.clone(), "", edited.clone()));
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            if discarded { writes.discard(); } else { assert_eq!(writes.finish_raw(true).as_deref(), Some(&base)); }
+            assert!(!save.is_finished());
+            drop(guard);
+            assert_eq!(save.join().unwrap().is_ok(), !discarded);
+        });
+        let saved = with_access(&access, |guard| guard.load(&path)).unwrap().terminal.font_size;
+        assert_eq!(saved, if discarded { 13.0 } else { 31.0 });
+    }
+}
+
+#[test]
 fn a_file_without_comments_keeps_its_order() {
     let dir = ConfigDir::new("order");
     let path = dir.file();

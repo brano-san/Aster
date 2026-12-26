@@ -42,13 +42,12 @@ pub struct SettingsBatch {
 
 impl SettingsBatch {
     pub fn save(&self, access: &std::sync::Mutex<ConfigAccess>, path: &Path, config: &mut Config, sealed: &str, base: Config) -> io::Result<()> {
-        let mut failed = self.failed.lock().unwrap();
+        let unwritten = self.failed.lock().unwrap().clone();
         let cancelled = self.cancelled.clone();
         let result = crate::command_output::within(std::time::Duration::from_secs(60), move || cancelled.load(std::sync::atomic::Ordering::Acquire), || {
-            with_access(access, |guard| guard.save_settings(path, config, sealed, Some(failed.as_deref().unwrap_or(&base))))
+            with_access(access, |guard| guard.save_settings(path, config, sealed, Some(unwritten.as_deref().unwrap_or(&base))))
         });
-        if result.is_ok() { *failed = None; }
-        else if failed.is_none() { *failed = Some(Box::new(base)); }
+        *self.failed.lock().unwrap() = if result.is_ok() { None } else { Some(unwritten.unwrap_or_else(|| Box::new(base))) };
         result
     }
 }
