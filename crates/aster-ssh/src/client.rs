@@ -135,6 +135,7 @@ pub struct Connection {
     pub exit: Receiver<Option<u32>>,
     pub files: Receiver<crate::sftp::Reply>,
     pub events: Receiver<SshEvent>,
+    pub shell_open: Arc<std::sync::atomic::AtomicBool>,
 }
 
 pub fn start(req: Request) -> Connection {
@@ -196,6 +197,7 @@ fn start_session_io(req: Request, format_error: fn(&str) -> String, diagnostic: 
     console.diagnostic = diagnostic;
     console.flow = flow;
     let stop_shell = console.stop_shell.clone();
+    let shell_open = console.shell_open.clone();
     console.proxy_factory = factory;
     let reads = crate::sftp::ReadClient::new(console.reads.clone());
     console.interactive = req.interactive_panel.then(|| event_tx.clone());
@@ -228,7 +230,7 @@ fn start_session_io(req: Request, format_error: fn(&str) -> String, diagnostic: 
             let _ = exit_tx.send(Some(FAILED));
         }
     }
-    (Connection { output, input, exit, files, events }, reads)
+    (Connection { output, input, exit, files, events, shell_open }, reads)
 }
 
 fn runtime() -> Option<&'static tokio::runtime::Runtime> {
@@ -549,6 +551,7 @@ async fn session(req: &Request, console: &Shared, replies: crossbeam_channel::Se
     };
     con.forward_status(forwards.borrow_and_update().clone());
     let mut writes = std::collections::VecDeque::new();
+    con.shell_open.store(true, std::sync::atomic::Ordering::Release);
     loop {
         if sending.is_none() {
             if let Some(command) = writes.pop_front() {
@@ -655,6 +658,7 @@ async fn session(req: &Request, console: &Shared, replies: crossbeam_channel::Se
                         if let Some(events) = &con.forwards { let _ = events.send(SshEvent::RemoteShell(aster_proto::remote_shell::Report::Error(aster_proto::remote_shell::Error::Unavailable))); }
                     }
                 }
+                Some(Input::Typed(typed)) => typed.reach_shell(),
                 Some(Input::Sftp(request)) => files.submit(request),
                 Some(Input::Interactive(_) | Input::HostKey(_)) => {}
                 Some(Input::Forward(command)) => { let _ = conn.forwards.commands.send(command); }

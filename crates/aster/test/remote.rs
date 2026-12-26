@@ -23,6 +23,45 @@ fn ssh_channel_output_places_sixel_without_a_pseudoconsole() {
 }
 
 #[test]
+fn a_password_typed_for_the_client_keeps_the_login_script() {
+    use aster_core::profile::{LoginStep, Stream};
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+    let options = Stream { login: Some(vec![
+        LoginStep { expect: "$ ".into(), send: r"sudo -i\r".into(), ..Default::default() },
+        LoginStep { expect: "password:".into(), send: r"hunter2\r".into(), ..Default::default() },
+    ]), ..Default::default() };
+    let (input, mut queue) = tokio::sync::mpsc::unbounded_channel();
+    let (output, shown) = crossbeam_channel::unbounded();
+    let shell_open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let spawned = Spawned {
+        pty: Box::new(Channel { input: input.clone(), shell_open: shell_open.clone() }),
+        reader: Box::new(Output::new(shown, None)),
+        writer: Box::new(Keys(input)), raw: None, wait: Box::new(|| Some(0)),
+    };
+    let mut session = crate::stream::Prepared::new(Some(&options)).unwrap().wrap(spawned);
+    session.writer.write_all(b"pw\r").unwrap();
+    assert!(matches!(queue.blocking_recv(), Some(Input::Typed(_))));
+    assert_eq!(queue.blocking_recv(), Some(Input::Data(b"pw\r".to_vec())));
+    shell_open.store(true, std::sync::atomic::Ordering::Release);
+    output.send(b"u@h:~$ ".to_vec()).unwrap();
+    let deadline = std::time::Instant::now() + WAIT;
+    let reply = loop {
+        if let Ok(reply) = queue.try_recv() { break reply; }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    assert_eq!(reply, Input::Data(b"sudo -i\r".to_vec()));
+    assert!(!session.pty.login_ready());
+    session.writer.write_all(b"s").unwrap();
+    assert!(session.pty.login_ready());
+    assert_eq!(queue.blocking_recv(), Some(Input::Data(b"s".to_vec())));
+    output.send(b"other password:".to_vec()).unwrap();
+    drop(output);
+    session.reader.read_to_end(&mut Vec::new()).unwrap();
+    assert!(queue.try_recv().is_err());
+}
+
+#[test]
 fn downloads_use_the_session_directory_after_navigation() {
     let path = PathBuf::from("chosen");
     let list = FileRequest::List { id: 1, paths: vec!["/remote".into()] };

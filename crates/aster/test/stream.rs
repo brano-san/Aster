@@ -351,6 +351,41 @@ fn typing_a_command_disarms_an_unmatched_login_step() {
 }
 
 #[test]
+fn only_input_that_reaches_the_shell_disarms_the_login_script() {
+    struct Client(Sender<Arc<aster_platform::LoginGate>>);
+    impl Pty for Client {
+        fn typed(&self, login: &Arc<aster_platform::LoginGate>) { self.0.send(login.clone()).unwrap(); }
+        fn resize(&self, _: u16, _: u16) {}
+        fn kill(&self) {}
+        fn pid(&self) -> u32 { 0 }
+    }
+    for protected in [false, true] {
+        let (typed, reports) = unbounded();
+        let mut fake = fake();
+        fake.spawned.pty = Box::new(Client(typed));
+        let options = Stream { login: Some(vec![
+            LoginStep { expect: "$ ".into(), send: r"sudo -i\r".into(), ..Default::default() },
+            LoginStep { expect: "password:".into(), send: r"hunter2\r".into(), ..Default::default() },
+        ]), ..Default::default() };
+        let mut session = wrap(fake.spawned, Some(&options));
+        for keys in [b"p".as_slice(), b"w", b"\r"] {
+            if protected { session.pty.protected_writer().unwrap()(keys.to_vec()).unwrap(); }
+            else { session.writer.write_all(keys).unwrap(); }
+            assert_eq!(fake.keys.recv_timeout(WAIT).unwrap(), keys);
+        }
+        fake.output.send(b"u@h:~$ ".to_vec()).unwrap();
+        assert_eq!(fake.raw.recv_timeout(WAIT), Ok(b"sudo -i\r".to_vec()));
+        assert_eq!(reports.len(), if protected { 3 } else { 2 });
+        reports.recv().unwrap().complete();
+        fake.output.send(b"other password:".to_vec()).unwrap();
+        drop(fake.output);
+        session.reader.read_to_end(&mut Vec::new()).unwrap();
+        session.raw.as_mut().unwrap().write_all(b"after").unwrap();
+        assert_eq!(fake.raw.recv_timeout(WAIT).unwrap(), b"after");
+    }
+}
+
+#[test]
 fn a_bare_enter_keeps_the_login_script() {
     let fake = fake();
     let mut session = wrap(fake.spawned, Some(&password_step()));

@@ -310,6 +310,7 @@ impl LoginGate {
 pub trait Pty: Send + Sync {
     fn on_login(&self, notify: Box<dyn FnOnce() + Send>) { notify(); }
     fn login_ready(&self) -> bool { true }
+    fn typed(&self, login: &std::sync::Arc<LoginGate>) { login.complete(); }
     fn key_sender(&self) -> Option<KeySender> { None }
     fn transfer_writer(&self) -> Option<TransferWriter> { None }
     fn batch_keys(&self) -> bool { false }

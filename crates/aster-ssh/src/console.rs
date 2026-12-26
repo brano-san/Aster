@@ -3,8 +3,28 @@ pub use aster_proto::ssh::{HostKeyAnswer, HostKeyDecision, HostKeyPrompt, Intera
 use crossbeam_channel::Sender;
 use tokio::sync::mpsc::UnboundedReceiver;
 
+#[derive(Clone)]
+pub struct Typed(std::sync::Arc<dyn Fn() + Send + Sync>);
+
+impl Typed {
+    pub fn new(reached: impl Fn() + Send + Sync + 'static) -> Self { Self(std::sync::Arc::new(reached)) }
+
+    pub(crate) fn reach_shell(&self) { (self.0)(); }
+}
+
+impl std::fmt::Debug for Typed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("Typed") }
+}
+
+impl PartialEq for Typed {
+    fn eq(&self, other: &Self) -> bool { std::sync::Arc::ptr_eq(&self.0, &other.0) }
+}
+
+impl Eq for Typed {}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Input {
+    Typed(Typed),
     Data(Vec<u8>),
     Transfer(Vec<u8>, aster_proto::transfer_write::Receipt),
     RemoteShell(aster_proto::remote_shell::Command),
@@ -84,6 +104,7 @@ pub struct Console {
     pub(crate) io: std::sync::Arc<TestIo>,
     pub(crate) out: std::sync::Arc<Sender<Vec<u8>>>,
     pub(crate) stop_shell: tokio_util::sync::CancellationToken,
+    pub(crate) shell_open: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub(crate) flow: Option<std::sync::Arc<crate::output::Flow>>,
     pub(crate) input: Option<UnboundedReceiver<Input>>,
     pub size: (u16, u16),
@@ -103,7 +124,7 @@ pub fn crlf(text: &str) -> String {
 
 impl Console {
     pub fn new(out: Sender<Vec<u8>>, input: UnboundedReceiver<Input>, size: (u16, u16)) -> Self {
-        Self { #[cfg(test)] io: Default::default(), out: std::sync::Arc::new(out), stop_shell: Default::default(), flow: None, input: Some(input), size, closed: false, interactive: None, forwards: None, proxy_factory: None, reads: Default::default(), typed_ahead: Vec::new(), format_error: str::to_owned, diagnostic: aster_proto::ssh_diagnostic::Diagnostic::english }
+        Self { #[cfg(test)] io: Default::default(), out: std::sync::Arc::new(out), stop_shell: Default::default(), shell_open: Default::default(), flow: None, input: Some(input), size, closed: false, interactive: None, forwards: None, proxy_factory: None, reads: Default::default(), typed_ahead: Vec::new(), format_error: str::to_owned, diagnostic: aster_proto::ssh_diagnostic::Diagnostic::english }
     }
 
     pub fn with_error_formatter(mut self, format_error: fn(&str) -> String) -> Self {
@@ -185,7 +206,7 @@ impl Console {
                         return Some(String::from_utf8_lossy(line).into_owned());
                     }
                 }
-                Input::Transfer(..) | Input::RemoteShell(_) | Input::Resize(..) | Input::Sftp(_) | Input::Interactive(_) | Input::HostKey(_) | Input::Forward(_) => {}
+                Input::Typed(_) | Input::Transfer(..) | Input::RemoteShell(_) | Input::Resize(..) | Input::Sftp(_) | Input::Interactive(_) | Input::HostKey(_) | Input::Forward(_) => {}
                 Input::Close => return None,
             }
         }

@@ -156,6 +156,48 @@ fn a_new_host_is_confirmed_then_a_password_opens_a_shell_that_follows_the_pane()
 }
 
 #[test]
+fn answers_to_the_client_are_not_input_of_the_shell() {
+    let (port, _server_port) = serve();
+    let mut pane = connect_to(port, temp_ssh_dir());
+    let reached = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = || reached.load(std::sync::atomic::Ordering::SeqCst);
+    let send = |pane: &Pane, text: &str| {
+        let reached = reached.clone();
+        let typed = crate::console::Typed::new(move || { reached.fetch_add(1, std::sync::atomic::Ordering::SeqCst); });
+        pane.conn.input.send(Input::Typed(typed)).unwrap();
+        pane.send(text);
+    };
+    pane.wait_for("(yes/no)? ");
+    send(&pane, "yes\r");
+    pane.wait_for("password: ");
+    send(&pane, "wrong\r");
+    pane.wait_for("try again");
+    assert!(!pane.conn.shell_open.load(std::sync::atomic::Ordering::SeqCst));
+    send(&pane, "secret\r");
+    pane.wait_for("welcome");
+    assert!(pane.conn.shell_open.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(count(), 0);
+    send(&pane, "hi\r");
+    pane.wait_for("got:hi");
+    assert_eq!(count(), 1);
+}
+
+#[test]
+fn keys_typed_ahead_of_the_shell_are_its_input() {
+    let (port, _server_port) = serve();
+    let mut pane = connect_to(port, temp_ssh_dir());
+    pane.wait_for("(yes/no)? ");
+    pane.send("yes\r");
+    pane.wait_for("password: ");
+    pane.send("secret\r");
+    let (tx, reached) = crossbeam_channel::unbounded();
+    pane.conn.input.send(Input::Typed(crate::console::Typed::new(move || tx.send(()).unwrap()))).unwrap();
+    pane.send("early\r");
+    pane.wait_for("got:early");
+    assert_eq!(reached.len(), 1);
+}
+
+#[test]
 fn an_encrypted_key_from_the_config_logs_in_after_its_passphrase() {
     let (port, _server_port) = serve();
     let dir = temp_ssh_dir();
@@ -1471,7 +1513,7 @@ fn pane_with_flow(port: u16, drain: Option<&OutputDrain>) -> (Pane, Arc<crate::c
     let mut req = request(format!("ann@127.0.0.1:{port}"), temp_ssh_dir());
     req.verify_host_keys = false;
     runtime().unwrap().spawn(async move { let _ = finished.send(run(req, console, reply).await); });
-    let mut pane = Pane { conn: Connection { output, input, exit, files, events: crossbeam_channel::never() }, seen: String::new() };
+    let mut pane = Pane { conn: Connection { output, input, exit, files, events: crossbeam_channel::never(), shell_open: Default::default() }, seen: String::new() };
     pane.wait_for("password: ");
     pane.send("secret\r");
     pane.wait_for("welcome");
@@ -2114,7 +2156,7 @@ fn held_shell(files: bool) -> (Pane, Arc<crate::console::TestIo>, Fixture) {
     let mut req = request(format!("ann@127.0.0.1:{port}"), temp_ssh_dir());
     req.verify_host_keys = false;
     runtime().unwrap().spawn(async move { let _ = finished.send(run(req, console, reply).await); });
-    let mut pane = Pane { conn: Connection { output, input, exit, files: files_rx, events }, seen: String::new() };
+    let mut pane = Pane { conn: Connection { output, input, exit, files: files_rx, events, shell_open: Default::default() }, seen: String::new() };
     pane.wait_for("password: ");
     pane.send("secret\r");
     if files { signal(&seen.shell_started); } else { pane.wait_for("welcome"); }

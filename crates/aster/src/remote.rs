@@ -24,25 +24,34 @@ impl Write for Keys {
     }
 }
 
-struct Channel(UnboundedSender<Input>);
+struct Channel {
+    input: UnboundedSender<Input>,
+    shell_open: Arc<std::sync::atomic::AtomicBool>,
+}
 
 impl Pty for Channel {
+    fn typed(&self, login: &Arc<aster_platform::LoginGate>) {
+        if self.shell_open.load(std::sync::atomic::Ordering::Acquire) { return login.complete(); }
+        let login = login.clone();
+        let _ = self.input.send(Input::Typed(aster_ssh::console::Typed::new(move || login.complete())));
+    }
+
     fn key_sender(&self) -> Option<aster_platform::KeySender> {
-        let input = self.0.clone();
+        let input = self.input.clone();
         Some(Box::new(move |bytes| input.send(Input::Data(bytes)).map_err(|_| io::ErrorKind::BrokenPipe.into())))
     }
 
     fn transfer_writer(&self) -> Option<aster_platform::TransferWriter> {
-        let input = self.0.clone();
+        let input = self.input.clone();
         Some(std::sync::Arc::new(move |bytes, receipt| input.send(Input::Transfer(bytes, receipt)).map_err(|_| io::ErrorKind::BrokenPipe.into())))
     }
 
     fn resize(&self, cols: u16, rows: u16) {
-        let _ = self.0.send(Input::Resize(cols, rows));
+        let _ = self.input.send(Input::Resize(cols, rows));
     }
 
     fn kill(&self) {
-        let _ = self.0.send(Input::Close);
+        let _ = self.input.send(Input::Close);
     }
 
     fn pid(&self) -> u32 {
@@ -277,7 +286,7 @@ pub fn connect<P: aster_platform::Platform>(destination: &str, cols: u16, rows: 
     let (conn, client, drain) = client::start_with_notifications(req, aster_core::i18n::ssh_error, aster_core::i18n::ssh_diagnostic, Some(P::proxy_command));
     let exit = conn.exit;
     let spawned = Spawned {
-        pty: Box::new(Channel(conn.input.clone())),
+        pty: Box::new(Channel { input: conn.input.clone(), shell_open: conn.shell_open }),
         reader: Box::new(Output::ssh(conn.output, drain)),
         writer: Box::new(Keys(conn.input.clone())),
         raw: None,

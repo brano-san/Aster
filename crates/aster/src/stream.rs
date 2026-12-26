@@ -13,7 +13,14 @@ struct Keys {
     line: Line,
     outgoing: Arc<Mutex<Outgoing>>,
     display: Option<Arc<Display>>,
-    login: Option<Arc<aster_platform::LoginGate>>,
+    login: Option<(Arc<aster_platform::LoginGate>, std::sync::Weak<dyn Pty>)>,
+}
+
+fn typed(pty: &std::sync::Weak<dyn Pty>, login: &Arc<aster_platform::LoginGate>) {
+    match pty.upgrade() {
+        Some(pty) => pty.typed(login),
+        None => login.complete(),
+    }
 }
 
 struct Duplex {
@@ -57,8 +64,9 @@ impl Pty for StreamPty {
         let line = self.line.upgrade()?;
         let outgoing = self.outgoing.upgrade()?;
         let login = self.login.clone();
+        let pty = Arc::downgrade(&self.inner);
         Some(Box::new(move |bytes| {
-            if let Some(login) = &login { login.complete(); }
+            if let Some(login) = &login { typed(&pty, login); }
             let bytes = outgoing.lock().map_err(|_| io::ErrorKind::BrokenPipe)?.protected_input(&bytes);
             let mut writer = line.lock().map_err(|_| io::ErrorKind::BrokenPipe)?;
             writer.write_all(&bytes)?;
@@ -90,7 +98,8 @@ impl Pty for StreamPty {
 
 impl Write for Keys {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if let Some(login) = self.login.take_if(|login| login.ready() || aster_proto::scripts::is_typed(buf)) { login.complete(); }
+        self.login.take_if(|(login, _)| login.ready());
+        if let Some((login, pty)) = self.login.as_ref().filter(|_| aster_proto::scripts::is_typed(buf)) { typed(pty, login); }
         let (send, echo) = {
             let mut outgoing = self.outgoing.lock().map_err(|_| io::ErrorKind::BrokenPipe)?;
             let (send, echo) = outgoing.feed_echo(buf);
@@ -193,7 +202,7 @@ fn wrap_display(spawned: Spawned, mut options: StreamOptions, timeout: Option<st
     };
     let (mut incoming, _) = Incoming::new(&options);
     let login = script.as_ref().map(|_| Arc::<aster_platform::LoginGate>::default());
-    let typing = login.clone();
+    let typing = login.clone().map(|login| (login, Arc::downgrade(&pty)));
     let mut transfer = pty.transfer_writer();
     let mut replies = login.clone().map(|login| {
         let error = data_tx.clone();
