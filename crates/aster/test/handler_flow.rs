@@ -294,6 +294,24 @@ fn password_prompts_are_answered_in_order_and_follow_their_pane() {
 }
 
 #[test]
+fn the_password_prompt_of_a_closed_session_gives_the_keyboard_back() {
+    let mut bench = Bench::new();
+    let window = bench.open(1);
+    let pane = bench.start_shell(&window);
+    let closed = pane + 1000;
+    let (_lease, lifetime) = crossbeam_channel::bounded(0);
+    let prompt = AccessPrompt { session: Some((closed, lifetime)), issue: None, reply: Box::new(|_| panic!("a closed session was answered")) };
+    bench.handler.queue_access(1, prompt);
+    bench.handler.event(&window, Event::Char('x'));
+    bench.handler.relocate_access(1, closed, None);
+    assert!(bench.handler.vault_access.is_empty());
+    bench.handler.event(&window, Event::Char('y'));
+    let shell = bench.shell.clone();
+    wait_for(|| !shell.typed().is_empty());
+    assert_eq!(shell.typed(), "y");
+}
+
+#[test]
 fn settings_wait_for_the_editor_save_and_never_replace_its_text() {
     let mut bench = Bench::new();
     let window = bench.open(1);
