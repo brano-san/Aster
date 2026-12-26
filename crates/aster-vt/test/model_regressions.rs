@@ -208,6 +208,33 @@ fn text_inserted_before_a_wide_character_at_the_edge_stays_whole() {
 }
 
 #[test]
+fn an_inserted_character_keeps_every_other_character_of_the_row_whole() {
+    let mut bad = Vec::new();
+    for cols in 4..=8usize { for shape in 0..1u32 << cols {
+        let mut row = Vec::new();
+        let mut used = 0;
+        for i in 0..cols as u32 {
+            let wide = shape >> i & 1 == 1;
+            if used + 1 + usize::from(wide) > cols { break; }
+            used += 1 + usize::from(wide);
+            row.push(char::from_u32(if wide { 0x4e00 } else { 0x61 } + i).unwrap());
+        }
+        let width = |text: &[char]| text.iter().map(|c| 1 + usize::from(!c.is_ascii())).sum::<usize>();
+        for at in 0..row.len() { for inserted in ['X', '漢'] {
+            let column = width(&row[..at]);
+            if column + width(&[inserted]) > cols { continue; }
+            let mut expected = [&row[..at], &[inserted], &row[at..]].concat();
+            while width(&expected) > cols { expected.pop(); }
+            let mut t = Terminal::new(Size::new(cols, 2), Options::default(), Arc::new(|_| {}));
+            t.feed(format!("{}\x1b[1;{}H\x1b[4h{inserted}", row.iter().collect::<String>(), column + 1).as_bytes());
+            let shown = t.screen_text().lines().next().unwrap().to_owned();
+            if shown != expected.iter().collect::<String>() { bad.push(format!("{row:?} {at} {inserted} {shown}")); }
+        } }
+    } }
+    assert!(bad.is_empty(), "{} {:#?}", bad.len(), &bad[..bad.len().min(5)]);
+}
+
+#[test]
 fn a_program_writes_into_the_same_cell_after_the_width_changes() {
     let mut bad = Vec::new();
     for (text, step, from, to, expected) in [("abcd@xxxxx", "\x1b[A\x1b[5G", 5, 4, "abcdZxxxxx"), ("babbcaaccabcbacbcb@xxx", "\x1b[A\x1b[9G", 10, 3, "acbcbZxxx"), ("abcdef", "", 5, 9, "abcdefZ"), ("abcdefgh", "\x1b[2G", 4, 10, "abcdeZgh")] {

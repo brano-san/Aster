@@ -79,7 +79,8 @@ impl HandlerWithMarks<'_> {
         let cursor = &self.term.grid().cursor;
         let edge = self.term.columns().saturating_sub(c.width().unwrap_or(0));
         let (point, wraps) = (cursor.point, cursor.input_needs_wrap);
-        if !wraps && point.column.0 < edge && edge < self.term.columns() { self.term.grid_mut()[point.line][Column(edge)].flags.remove(crate::Flags::WIDE_CHAR_SPACER); }
+        if wraps || point.column.0 >= edge { return; }
+        for cell in &mut self.term.grid_mut()[point.line][Column(edge)..] { cell.flags.remove(crate::Flags::WIDE_CHAR | crate::Flags::WIDE_CHAR_SPACER); }
     }
 
     fn shifted_cells(&mut self) {
