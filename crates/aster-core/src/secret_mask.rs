@@ -15,10 +15,10 @@ const PATTERNS: &[&str] = &[
     r#"(?i)\b(?:[a-z0-9]+[_-])*(?:password|passwd|token|secret|api[_-]?key)\s*=\s*(?:"(?P<double>[^"]*)"|'(?P<single>[^']*)'|(?P<bare>[^\s&#;,'"<>]+))"#,
 ];
 
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum Key { #[default] Outside, Assumed, Inside }
 
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct PemState(Key);
 
 pub(crate) const SCAN_LIMIT: usize = 2000;
@@ -27,6 +27,12 @@ const OPENING_LINES: usize = 256;
 const OPENING_BYTES: usize = 32 * 1024;
 const KEY_WIDTH: usize = 24;
 const LABEL_END: &str = "PRIVATE KEY-----";
+
+static ESCAPES: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| Regex::new(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-_])").unwrap());
+
+fn without_escapes(line: &str) -> std::borrow::Cow<'_, str> {
+    if line.as_bytes().contains(&27) { ESCAPES.replace_all(line, "") } else { std::borrow::Cow::Borrowed(line) }
+}
 
 fn key_text(line: &str) -> bool {
     !line.is_empty() && line.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'+' | b'='))
@@ -60,13 +66,13 @@ pub(crate) fn preview_state(vt: &aster_vt::Terminal, row: i32) -> Option<PemStat
 }
 
 fn saved_with_prefix(terminal: &crate::app::Shared, limit: usize, clean: impl Fn(&str) -> std::borrow::Cow<'_, str>) -> (Vec<String>, PemState) {
-    let (snapshot, version, evicted) = {
+    let (snapshot, version, initial) = {
         let mut vt = terminal.lock();
         let evicted = !vt.mode().contains(aster_vt::TermMode::ALT_SCREEN) && vt.history_coordinates().1 > -i64::from(vt.buffer_lines().0);
-        (vt.saved_tail_snapshot(limit), vt.buffer_version(), evicted)
+        let initial = if evicted { PemState::unknown() } else { PemState::before(&vt, vt.buffer_lines().0).1 };
+        (vt.saved_tail_snapshot(limit), vt.buffer_version(), initial)
     };
     let lines = snapshot.serialize(clean);
-    let initial = if evicted { PemState::unknown() } else { PemState::default() };
     let state = if lines.len() < limit || lines.is_empty() { initial } else {
         let vt = terminal.lock();
         if vt.buffer_version() == version { saved_prefix(&vt, &lines, initial) } else { PemState::unknown() }
@@ -114,19 +120,37 @@ impl PemState {
 
     fn known(self) -> Option<bool> { (self.0 != Key::Assumed).then_some(self.0 == Key::Inside) }
 
+    pub(crate) fn near(vt: &aster_vt::Terminal, row: i32) -> Self {
+        preview_state(vt, row).unwrap_or_else(|| {
+            let mut start = vt.logical_start(row - SCAN_LIMIT as i32);
+            let mut pem = Self::opening_at(vt, start);
+            let mut text = String::new();
+            while start < row {
+                start = vt.read_logical_text(start, &mut text);
+                pem.observe(&text);
+            }
+            pem
+        })
+    }
+
     fn opening(lines: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
         let mut remaining = OPENING_BYTES;
-        let mut previous = 0;
+        let mut previous = [0; 3];
         let mut shaped = false;
         for (index, line) in lines.into_iter().enumerate() {
-            let line = line.as_ref().trim();
-            if index == OPENING_LINES || line.len() > remaining { return Self::default(); }
-            remaining -= line.len();
+            let line = line.as_ref();
+            if index == OPENING_LINES || line.len() >= remaining { return Self::default(); }
+            remaining -= line.len() + 1;
+            let line = without_escapes(line);
+            let line = line.trim();
             if key_boundary(line, "-----END ") { return Self(Key::Assumed); }
+            if line.starts_with("-----END ") && !line.contains("PRIVATE KEY") { return Self::default(); }
             if key_text(line) {
                 let mixed = line.bytes().any(|b| b.is_ascii_uppercase()) && line.bytes().any(|b| b.is_ascii_lowercase()) && line.bytes().any(|b| b.is_ascii_digit());
-                shaped |= mixed && line.len() >= KEY_WIDTH && line.len() == previous;
-                previous = if mixed { line.len() } else { 0 };
+                let length = if mixed { line.len() } else { 0 };
+                let [last, second, third] = previous;
+                shaped |= length >= KEY_WIDTH && (length == last || length == second && last != 0 && last == third);
+                previous = [length, last, second];
             } else if !key_heading(line) || key_boundary(line, "-----BEGIN ") { break; }
         }
         Self(if shaped { Key::Assumed } else { Key::Outside })
@@ -135,15 +159,17 @@ impl PemState {
     pub(crate) fn before(vt: &aster_vt::Terminal, row: i32) -> (i32, Self) {
         let (start, inside) = vt.pem_checkpoint(row);
         if let Some(inside) = inside { return (start, Self(if inside { Key::Inside } else { Key::Outside })); }
+        (start, Self::opening_at(vt, start))
+    }
+
+    fn opening_at(vt: &aster_vt::Terminal, mut next: i32) -> Self {
         let version = vt.buffer_version();
         let rows = (OPENING_BYTES / vt.size().cols).max(1);
-        let mut next = start;
-        let pem = Self::opening(std::iter::from_fn(|| {
+        Self::opening(std::iter::from_fn(|| {
             let fragment = vt.buffer_fragment(version, next, rows, (next, 0)..(next, 0))?;
             next = fragment.line.last + 1;
-            (!fragment.wraps).then_some(fragment.line.text)
-        }));
-        (start, pem)
+            Some(fragment.line.text)
+        }))
     }
 
     pub fn observe(&mut self, line: &str) -> Option<Range<usize>> {
@@ -227,14 +253,13 @@ impl Patterns {
     }
 
     fn stream_ranges(&self, line: &str, pem: &mut PemState, mut append: impl FnMut(Range<usize>)) {
-        static ESCAPES: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| Regex::new(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-_])").unwrap());
         if !line.as_bytes().contains(&27) {
             self.ranges(line, pem.observe(line)).for_each(append);
             return;
         }
         let mut state = *pem;
         let mut raw = self.ranges(line, state.observe(line)).peekable();
-        let plain = ESCAPES.replace_all(line, "");
+        let plain = without_escapes(line);
         let mut escapes = ESCAPES.find_iter(line).peekable();
         let mut skipped = 0;
         self.visit_ranges(&plain, pem.observe(&plain), |range| {
@@ -261,7 +286,8 @@ impl Patterns {
     }
 
     pub(crate) fn mask_saved_lines(&self, lines: Vec<String>) -> Vec<String> {
-        self.mask_saved_from(lines, PemState::default())
+        let state = PemState::opening(lines.iter().flat_map(|line| line.split('\n')));
+        self.mask_saved_from(lines, state)
     }
 
     fn mask_saved_from(&self, mut lines: Vec<String>, mut pem: PemState) -> Vec<String> {
@@ -279,7 +305,8 @@ impl Patterns {
     }
 
     pub fn mask_bytes(&self, bytes: &mut [u8]) {
-        self.mask_stream(bytes, &mut PemState::default());
+        let mut pem = PemState::opening(String::from_utf8_lossy(bytes).split('\n'));
+        self.mask_stream(bytes, &mut pem);
     }
 
     fn write_ranges(&self, text: &str, pem: &mut PemState) -> Vec<Range<usize>> {
@@ -340,6 +367,25 @@ impl Patterns {
 
     pub(crate) fn redact_buffer(&self, text: &str) -> String {
         self.redact_from(text, PemState::opening(text.split('\n')))
+    }
+
+    pub(crate) fn terminal_dump(&self, terminal: &crate::app::Shared) -> String {
+        let vt = terminal.lock();
+        let text = vt.debug_dump();
+        let state = |row| PemState::near(&vt, vt.logical_start(row));
+        let [scrollback, screen] = [vt.buffer_lines().0.max(-aster_vt::DUMP_HISTORY), -(vt.display_offset() as i32)].map(state);
+        drop(vt);
+        let mut result = String::with_capacity(text.len());
+        let mut pem = PemState::default();
+        let mut rest = text.as_str();
+        while !rest.is_empty() {
+            let (line, next) = rest.split_once('\n').unwrap_or((rest, ""));
+            self.append_redacted(line, &mut pem, &mut result);
+            if line.len() < rest.len() { result.push('\n'); }
+            rest = next;
+            if pem == PemState::default() { match line { "Scrollback:" => pem = scrollback, "Screen:" => pem = screen, _ => {} } }
+        }
+        result
     }
 
     fn redact_from(&self, text: &str, mut pem: PemState) -> String {
@@ -693,6 +739,14 @@ impl crate::app::App {
 
     pub(crate) fn selection_mask(&self, terminal: &aster_vt::Terminal) -> SelectionMask {
         self.secret_patterns.as_ref().map_or_else(Default::default, |patterns| patterns.selection(terminal))
+    }
+
+    pub(crate) fn terminal_state(&self, terminal: &crate::app::Shared) -> String {
+        match &self.secret_patterns { Some(patterns) => patterns.terminal_dump(terminal), None => terminal.lock().debug_dump() }
+    }
+
+    pub(crate) fn redact_screen(&self, text: String) -> String {
+        match &self.secret_patterns { Some(patterns) => patterns.redact_buffer(&text), None => text }
     }
 
     pub(crate) fn redact_output(&self, text: String) -> String {

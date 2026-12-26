@@ -1337,7 +1337,7 @@ impl Terminal {
             s.truncate(s.trim_end().len());
             s
         };
-        for line in self.term.topmost_line().0.max(-200)..0 {
+        for line in self.term.topmost_line().0.max(-DUMP_HISTORY)..0 {
             writeln!(dump, "{}", row(line)).unwrap();
         }
         self.image_dump(&mut dump);
@@ -1347,6 +1347,8 @@ impl Terminal {
         self.diagnostic_text(&dump)
     }
 }
+
+pub const DUMP_HISTORY: i32 = 200;
 
 fn config(options: &Options) -> Config {
     Config {

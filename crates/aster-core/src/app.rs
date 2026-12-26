@@ -1514,8 +1514,8 @@ impl App {
                 if let Some(pane) = self.focused_pane().filter(|id| self.panes.contains_key(id)) {
                     match action {
                         DebugSaveState => {
-                            let text = self.panes[&pane].terminal.lock().debug_dump();
-                            self.push(Effect::SaveState { pane, text: self.redact_output(text) });
+                            let text = self.terminal_state(&self.panes[&pane].terminal);
+                            self.push(Effect::SaveState { pane, text });
                         }
                         DebugCopyOutput => self.push(Effect::CopyRawOutput(pane)),
                         DebugPasteOutput => self.push(Effect::RequestTargetedPaste(crate::input::PasteTarget::DebugOutput(pane))),
@@ -1529,7 +1529,7 @@ impl App {
             DebugPasteState => self.push(Effect::RequestTargetedPaste(crate::input::PasteTarget::DebugFixture)),
             DebugCopyState => {
                 if let Some(terminal) = self.focused_terminal() {
-                    self.effects.push(Effect::SetClipboard(self.redact_output(terminal.lock().debug_dump())));
+                    self.effects.push(Effect::SetClipboard(self.terminal_state(&terminal)));
                 }
             }
             StartLogging => self.set_session_logging(true),

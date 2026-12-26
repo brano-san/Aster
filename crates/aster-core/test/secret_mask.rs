@@ -602,7 +602,7 @@ fn full_pass(vt: &Terminal, patterns: &Patterns) -> Vec<String> {
 }
 
 fn secret_output(random: &mut random::Random, size: Size) -> String {
-    let words = ["-----BEGIN PRIVATE KEY-----\r\n", "-----BEGIN PRIVATE KEY-----\r\n", "-----END PRIVATE KEY-----\r\n", "YWJj\r\n", "YWJjZA==\r\n", "YWJjYWJjYWJjYWJjYWJjYWJj\r\n", "token=abcdef", "token=界b", "token=", "xoxb-abcdefghijk ", "plain text", " ", "\r\n", "\r\n", "-----BEGIN ", "PRIVATE KEY-----", "a", "e\u{301}"];
+    let words = ["-----BEGIN PRIVATE KEY-----\r\n", "-----BEGIN PRIVATE KEY-----\r\n", "-----END PRIVATE KEY-----\r\n", "YWJj\r\n", "YWJjZA==\r\n", "YWJjYWJjYWJjYWJjYWJjYWJj\r\n", "MIIEvQIBADANBgkqhkiG9w0B\r\n", "MIIEvQIBADANBgkqhkiG9w0B\r\n", "AQEFAASCBKcwggSjAgEAAoIB\r\n", "-----END CERTIFICATE-----\r\n", "token=abcdef", "token=界b", "token=", "xoxb-abcdefghijk ", "plain text", " ", "\r\n", "\r\n", "-----BEGIN ", "PRIVATE KEY-----", "a", "e\u{301}"];
     let controls = ["\x1b[2J", "\x1b[J", "\x1b[K", "\x1b[1K", "\x1b[?1049h", "\x1b[?1049l", "\x1b[?1049l", "\x1bM", "\x1b[L", "\x1b[M", "\x1b[S", "\x1b[T", "\x1b[P", "\x1b[@", "\x1b[r", "\x1b[3J", "\x1b[2;4r", "\r", "\x08", "\x1b[?2026h", "\x1b[?2026l"];
     match random.below(10) {
         0..=6 => (0..1 + random.below(4)).map(|_| *random.pick(&words)).collect(),
@@ -752,4 +752,98 @@ fn a_long_archive_is_exported_whole() {
     let mut exported = Vec::new();
     Patterns::compile(&[]).0.write_redacted(text.as_bytes(), &mut exported).unwrap();
     assert!(exported == text.as_bytes());
+}
+
+fn in_terminal(size: Size, output: &str) -> crate::app::Shared {
+    let mut vt = Terminal::new(size, Options { scrollback: 20000, ..Options::default() }, Arc::new(|_| {}));
+    vt.feed(output.as_bytes());
+    Arc::new(aster_vt::FairMutex::new(vt))
+}
+
+fn every_text(patterns: &Patterns, text: &str) -> Vec<(&'static str, String)> {
+    let raw = |text: String| {
+        let mut bytes = text.into_bytes();
+        patterns.mask_bytes(&mut bytes);
+        String::from_utf8(bytes).unwrap()
+    };
+    let mut exported = Vec::new();
+    patterns.write_redacted(text.as_bytes(), &mut exported).unwrap();
+    let lines: Vec<String> = text.split_terminator('\n').map(str::to_owned).collect();
+    let main = in_terminal(Size::new(80, 24), &text.replace('\n', "\r\n"));
+    let alternate = in_terminal(Size::new(80, 24), &format!("\x1b[?1049h{}", text.replace('\n', "\r\n")));
+    vec![
+        ("export", String::from_utf8(exported).unwrap()),
+        ("text", patterns.redact_buffer(text)),
+        ("tail", patterns.terminal_tail(&main, usize::MAX)),
+        ("raw", raw(text.replace('\n', "\r\n"))),
+        ("styled raw", raw(text.lines().map(|line| format!("\x1b[1m{line}\x1b[0m\r\n")).collect())),
+        ("saved", patterns.saved_tail(&main, 5000).join("\n")),
+        ("saved again", patterns.mask_saved_lines(lines).join("\n")),
+        ("saved from the alternate screen", patterns.saved_tail(&alternate, 5000).join("\n")),
+    ]
+}
+
+#[test]
+fn every_text_hides_a_key_without_its_first_line() {
+    let patterns = Patterns::compile(&[]).0;
+    let body: String = (0..10).map(|i| key_line(i, 64) + "\n").collect();
+    let shown: Vec<_> = every_text(&patterns, &format!("{body}-----END PRIVATE KEY-----\nREADME\n")).into_iter()
+        .filter(|(_, text)| text.contains("MIIEvQ") || !text.contains("README")).collect();
+    assert!(shown.is_empty(), "{shown:#?}");
+}
+
+#[test]
+fn every_text_keeps_long_output_of_any_width() {
+    let patterns = Patterns::compile(&[]).0;
+    let mut hidden = Vec::new();
+    for width in [64, 76, 127, 128, 130, 200, 1000, 4000] {
+        let text: String = (0..(80 * 1024 / width).max(300)).map(|i| key_line(i, 80).repeat(50)[..width].to_owned() + "\n").collect();
+        hidden.extend(every_text(&patterns, &text).into_iter().filter(|(name, text)| !name.contains("alternate") && (text.contains("redacted") || text.contains("***"))).map(|(name, _)| (width, name)));
+    }
+    assert!(hidden.is_empty(), "{hidden:?}");
+}
+
+#[test]
+fn every_text_keeps_the_end_of_a_certificate() {
+    let patterns = Patterns::compile(&[]).0;
+    let body: String = (0..10).map(|i| key_line(i, 64) + "\n").collect();
+    let mut hidden = Vec::new();
+    for label in ["CERTIFICATE", "PUBLIC KEY", "CERTIFICATE REQUEST"] {
+        let text = format!("{body}Kc8=\n-----END {label}-----\n$ ls\n");
+        hidden.extend(every_text(&patterns, &text).into_iter().filter(|(_, text)| text.matches("MIIEvQ").count() != 10 || !text.contains("Kc8=")).map(|(name, _)| (label, name)));
+        if hidden_rows(80, 24, 100, &text.replace('\n', "\r\n")).iter().any(|(_, hidden)| *hidden) { hidden.push((label, "screen")); }
+    }
+    assert!(hidden.is_empty(), "{hidden:?}");
+    let keys = format!("{body}-----END CERTIFICATE-----\n-----BEGIN PRIVATE KEY-----\n{body}-----END PRIVATE KEY-----\n");
+    assert!(every_text(&patterns, &keys).iter().all(|(_, text)| text.matches("MIIEvQ").count() == 10));
+}
+
+#[test]
+fn a_key_drawn_in_a_narrow_column_is_hidden() {
+    let column = |lines: &[String]| lines.iter().enumerate().map(|(i, line)| format!("\x1b[{};41H{line}", i + 1)).collect::<String>();
+    let split = |text: &str| [text[..40].to_owned(), text[40..].to_owned()];
+    let key: Vec<String> = (0..10).flat_map(|i| split(&key_line(i, 64))).collect();
+    let shown = hidden_rows(80, 20, 0, &column(&key));
+    assert_eq!(shown.len(), 20);
+    assert!(shown.iter().all(|(_, hidden)| *hidden), "{shown:#?}");
+    let records: Vec<String> = (0..10).flat_map(|i| [key_line(i, 28), "passed".into()]).collect();
+    let names: Vec<String> = (0..20).map(|i| format!("ConvertFromBase64StringTest{}", "a".repeat(i % 3))).collect();
+    for ordinary in [records, names] { assert!(hidden_rows(80, 20, 0, &column(&ordinary)).iter().all(|(_, hidden)| !hidden), "{ordinary:#?}"); }
+}
+
+#[test]
+fn a_terminal_state_hides_a_key_whose_first_line_is_not_in_it() {
+    let patterns = Patterns::compile(&[]).0;
+    let body: String = (0..300).map(|i| key_line(i, 64) + "\r\n").collect();
+    for output in [format!("$ cat key\r\n-----BEGIN PRIVATE KEY-----\r\n{body}"), body[66 * 290..].to_owned(), format!("{}{}-----END PRIVATE KEY-----\r\n", "\r\n".repeat(30), &body[66 * 280..])] {
+        let terminal = in_terminal(Size::new(80, 6), &output);
+        assert!(terminal.lock().debug_dump().contains("MIIEvQ"));
+        let text = patterns.terminal_dump(&terminal);
+        assert!(!text.contains("MIIEvQ"), "{text}");
+    }
+    let long: String = (0..2500).map(|i| key_line(i, 64) + "\r\n").collect();
+    for ordinary in ["one\r\ntwo words\r\n".repeat(20), long, format!("{}-----END CERTIFICATE-----\r\n", &body[66 * 280..])] {
+        let terminal = in_terminal(Size::new(80, 6), &ordinary);
+        assert_eq!(patterns.terminal_dump(&terminal), terminal.lock().debug_dump());
+    }
 }

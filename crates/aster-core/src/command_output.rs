@@ -84,7 +84,7 @@ impl App {
         if text.is_empty() { return self.command_output_notice(t("No output")); }
         let text = self.redact_output(text);
         if action == Action::SaveCommandOutput {
-            self.push(Effect::ExportBuffer { pane, text, archive: Default::default(), patterns: self.secret_patterns.clone() });
+            self.push(Effect::ExportBuffer { pane, text, archive: Default::default(), patterns: None });
         } else {
             self.push(Effect::SetClipboard(text));
         }

@@ -3677,7 +3677,7 @@ fn command_menu_uses_clicked_block_masks_copies_and_waits_for_a_prompt() {
         assert!(a.take_effects().iter().any(|e| matches!(e, Effect::SetClipboard(text) if text == expected)));
     }
     a.command_target_action(target, Action::SaveCommandOutput);
-    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::ExportBuffer { text, archive, .. } if text == "out [redacted]\n" && archive.is_empty())));
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::ExportBuffer { text, archive, patterns: None, .. } if text == "out [redacted]\n" && archive.is_empty())));
     a.command_target_action(target, Action::SelectOutput);
     assert_eq!(vt.lock().selection_text().unwrap().trim(), "out sample");
     a.command_target_action(target, Action::RunCommandAgain);
