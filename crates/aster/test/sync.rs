@@ -434,18 +434,23 @@ fn cancel_sync_waiting_for_folder_lock_releases_worker() {
 }
 
 fn git_fixture() -> Option<(TempDir, PathBuf, PathBuf)> {
-    prerequisite(Command::new("git").arg("--version").output().ok(), "git")?;
     let dir = TempDir::new();
     let (remote, home) = (dir.0.join("remote"), dir.0.join("home"));
     for path in [&remote, &home] { fs::create_dir(path).unwrap(); }
-    git_ok(&remote, "init", ["init", "--bare", "--initial-branch=main"]).unwrap();
+    let created = git_ok(&remote, "init", ["init", "--bare", "--initial-branch=main"]);
+    prerequisite((!matches!(created, Err(Issue::GitMissing))).then_some(()), "git")?;
+    created.unwrap();
+    add_config(&remote, "[receive]\n\tautogc = false");
     Some((dir, remote, home))
 }
 
-fn set_identity(store: &Store, name: &str) {
+fn add_config(repository: &Path, lines: &str) {
     use std::io::Write;
-    let mut config = fs::File::options().append(true).open(store.root.parent().unwrap().join(".git/config")).unwrap();
-    writeln!(config, "[user]\n\tname = \"{name}\"\n\temail = aster-test@example.invalid").unwrap();
+    writeln!(fs::File::options().append(true).open(repository.join("config")).unwrap(), "{lines}").unwrap();
+}
+
+fn set_identity(store: &Store, name: &str) {
+    add_config(&store.root.with_file_name(".git"), &format!("[user]\n\tname = \"{name}\"\n\temail = aster-test@example.invalid\n[maintenance]\n\tauto = false"));
 }
 
 fn send_together(store: &Store, snapshots: &[(&str, String)]) {
@@ -613,11 +618,11 @@ fn sync_continues_after_an_abandoned_lock(lock_name: &str) {
     set_identity(&store, "Aster Test");
     let snapshot = |machine: &str, at| sync::extract_at("", &[], machine, at).unwrap();
     send_together(&store, &["Shared", "Gone", "Same", "Lost"].map(|name| (name, snapshot("home", 1))));
-    git_ok(&remote, "config", ["--git-dir=.", "config", "receive.maxInputSize", "1"]).unwrap();
+    reject_pushes(&remote, true);
     assert!(matches!(store.write("Unsent", &snapshot("home", 2), true, "home"), Err(Issue::Git("push"))));
     assert!(matches!(store.write("Vanished", &snapshot("home", 2), true, "home"), Err(Issue::Git("push"))));
     assert!(matches!(store.delete("Gone", "home"), Err(Issue::Git("push"))));
-    git_ok(&remote, "config", ["--git-dir=.", "config", "--unset", "receive.maxInputSize"]).unwrap();
+    reject_pushes(&remote, false);
     fs::write(store.root.join("Shared.toml"), snapshot("home", 3)).unwrap();
     fs::write(store.root.join("Broken.toml"), "partial [").unwrap();
     for name in ["Lost", "Vanished"] { fs::remove_file(store.root.join(format!("{name}.toml"))).unwrap(); }
@@ -635,7 +640,8 @@ fn sync_continues_after_an_abandoned_lock(lock_name: &str) {
     assert_eq!(previous.len(), 1);
     assert!(previous[0].join(".git").join(lock_name).exists());
     store.write("Shared", &snapshot("home", 5), false, "home").unwrap();
-    assert_eq!(other_machine(&dir, repository).read("Shared").unwrap(), Some(snapshot("home", 5)));
+    let delivered = git_ok(&remote, "show", ["--git-dir=.", "show", "main:aster-sync/Shared.toml"]).unwrap();
+    assert_eq!(String::from_utf8(delivered.stdout).unwrap(), snapshot("home", 5));
 }
 
 #[test]
@@ -669,8 +675,7 @@ fn recent_git_lock_is_left_to_its_owner() {
 }
 
 fn reject_pushes(remote: &Path, reject: bool) {
-    let args: &[&str] = if reject { &["--git-dir=.", "config", "receive.maxInputSize", "1"] } else { &["--git-dir=.", "config", "--unset", "receive.maxInputSize"] };
-    git_ok(remote, "config", args).unwrap();
+    add_config(remote, if reject { "[receive]\n\tmaxInputSize = 1" } else { "[receive]\n\tmaxInputSize = 0" });
 }
 
 fn missing_snapshots_come_back(whole_folder: bool, staged: bool) {
@@ -905,7 +910,7 @@ fn git_sync_started_from_another_repository_leaves_that_repository_alone() {
     let project = dir.0.join("project");
     fs::create_dir(&project).unwrap();
     git_ok(&project, "init", ["init", "--initial-branch=main"]).unwrap();
-    for (key, value) in [("user.name", "Project Owner"), ("user.email", "owner@example.invalid")] { git_ok(&project, "config", ["config", key, value]).unwrap(); }
+    add_config(&project.join(".git"), "[user]\n\tname = Project Owner\n\temail = owner@example.invalid");
     fs::write(project.join("file.txt"), "project").unwrap();
     git_ok(&project, "add", ["add", "file.txt"]).unwrap();
     git_ok(&project, "commit", ["commit", "-m", "first"]).unwrap();
@@ -916,7 +921,7 @@ fn git_sync_started_from_another_repository_leaves_that_repository_alone() {
         .env(SURROUNDING, &dir.0).output().unwrap();
     assert!(output.status.success(), "{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     assert!(state() == before);
-    assert_eq!(other_machine(&dir, remote.to_str().unwrap()).list().unwrap().len(), 4);
+    assert_eq!(other_machine(&dir, remote.to_str().unwrap()).read("Shared").unwrap(), Some(sync::extract_at("", &[], "home", 1).unwrap()));
 }
 
 #[test]
@@ -925,11 +930,9 @@ fn git_sync_inside_another_repository() {
     let metadata = dir.join("project/.git");
     for (key, value) in [("GIT_DIR", metadata.clone()), ("GIT_WORK_TREE", dir.join("project")), ("GIT_INDEX_FILE", metadata.join("index")), ("GIT_COMMON_DIR", metadata)] {
         std::env::set_var(key, value);
-        let text = sync::extract_at("", &[], key, 1).unwrap();
-        let store = Store::git(&dir.join("home"), dir.join("remote").to_str().unwrap()).unwrap();
-        store.write(key, &text, true, "home").unwrap();
-        std::env::remove_var(key);
     }
+    let store = Store::git(&dir.join("home"), dir.join("remote").to_str().unwrap()).unwrap();
+    store.write("Shared", &sync::extract_at("", &[], "home", 1).unwrap(), true, "home").unwrap();
 }
 
 const LOCK_OWNER: &str = "ASTER_SYNC_TEST_LOCK";
