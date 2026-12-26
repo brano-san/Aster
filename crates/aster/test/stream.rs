@@ -386,6 +386,29 @@ fn only_input_that_reaches_the_shell_disarms_the_login_script() {
 }
 
 #[test]
+fn the_app_learns_when_the_last_login_reply_is_written() {
+    let step = |expect: &str, send: &str| LoginStep { expect: expect.into(), send: send.into(), ..Default::default() };
+    let stream = Stream { login: Some(vec![step("login:", "ann"), step("password:", "pw")]), ..Default::default() };
+    let profile = aster_core::profile::Profile { stream: Some(stream.clone()), socket: Some("telnet://host:23".into()), ..Default::default() };
+    let mut app = aster_core::app::App::new(Default::default(), vec![profile], true, None, Arc::new(|| {}));
+    app.open_default_tab();
+    let pane = app.cli_focused_id().unwrap();
+    let fake = fake();
+    let session = wrap(fake.spawned, Some(&stream));
+    let (wake, woken) = unbounded();
+    watch_login(&mut app, pane, &*session.pty, move || wake.send(()).unwrap());
+    for (prompt, reply, last) in [("login:", b"ann".as_slice(), false), ("password:", b"pw".as_slice(), true)] {
+        fake.output.send(prompt.into()).unwrap();
+        assert_eq!(fake.raw.recv_timeout(WAIT).unwrap(), reply);
+        if last { woken.recv_timeout(WAIT).unwrap(); } else { assert!(woken.is_empty()); }
+    }
+    let plain = wrap(self::fake().spawned, Some(&stream));
+    app.open_tab(aster_core::profile::Profile::new("local:a", "A", "a", &[]));
+    let local = app.cli_focused_id().unwrap();
+    watch_login(&mut app, local, &*plain.pty, || panic!());
+}
+
+#[test]
 fn a_bare_enter_keeps_the_login_script() {
     let fake = fake();
     let mut session = wrap(fake.spawned, Some(&password_step()));

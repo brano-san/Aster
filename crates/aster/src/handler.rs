@@ -2349,6 +2349,10 @@ impl<P: Platform> Handler<P> {
 
     fn try_session(&mut self, start: crate::session::Start, spawned: aster_platform::Spawned, terminal: aster_core::app::Shared, reattached: bool) -> Option<Session> {
         let (window, pane) = (start.window, start.pane);
+        if let Some(state) = self.windows.get_mut(&window) {
+            let waker = self.waker.clone();
+            crate::stream::watch_login(&mut state.app, pane, &*spawned.pty, move || waker.wake());
+        }
         match Session::try_start(start, spawned, terminal.clone()) {
             Ok(session) => Some(session),
             Err((error, spawned)) => {

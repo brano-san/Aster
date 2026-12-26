@@ -119,6 +119,14 @@ impl Write for Keys {
     }
 }
 
+pub(crate) fn watch_login(app: &mut aster_core::app::App, pane: aster_core::panes::PaneId, pty: &dyn Pty, wake: impl FnOnce() + Send + 'static) {
+    let Some(done) = app.await_login(pane) else { return };
+    pty.on_login(Box::new(move || {
+        done.store(true, std::sync::atomic::Ordering::Release);
+        wake();
+    }));
+}
+
 fn login_failed(display: &Display) {
     let message = aster_core::i18n::tf("Cannot write {file}", &[("file", "PTY")]);
     display.stage(format!("\x1b[31m{message}\x1b[0m\r\n").into_bytes())();

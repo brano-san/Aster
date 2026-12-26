@@ -184,6 +184,7 @@ impl App {
     }
 
     pub(crate) fn note_input(&mut self, pane: PaneId, bytes: &[u8]) {
+        self.typed_before_layout(pane, bytes);
         if let Some(p) = self.panes.get_mut(&pane) {
             p.status.non_prompt = None;
             self.dirty |= p.correction.take().is_some();

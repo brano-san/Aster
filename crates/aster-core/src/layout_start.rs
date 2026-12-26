@@ -52,7 +52,11 @@ impl crate::app::Pane {
 
     pub(crate) fn layout_ready(&self) -> bool {
         !self.layout_commands.is_empty() && self.pending.is_none() && !self.ssh_connecting && self.exited.is_none()
-            && self.reconnect_at.is_none() && !self.disconnected
+            && self.reconnect_at.is_none() && !self.disconnected && !self.login_running()
+    }
+
+    fn login_running(&self) -> bool {
+        self.login.as_ref().is_some_and(|done| !done.load(std::sync::atomic::Ordering::Acquire))
     }
 }
 
@@ -175,7 +179,26 @@ pub fn worktree_args(repository: &std::path::Path, branch: &str) -> Option<(std:
     Some((target, args))
 }
 
+fn asks_for_secret(terminal: &aster_vt::Terminal) -> bool {
+    terminal.private_input() || aster_proto::prompt::is_password_prompt(&terminal.prompt_line().0)
+}
+
 impl App {
+    pub(crate) fn typed_before_layout(&mut self, pane: PaneId, bytes: &[u8]) {
+        let Some(pane) = self.panes.get_mut(&pane) else { return };
+        if pane.layout_commands.is_empty() || !pane.login_running() || pane.ssh_connecting || !aster_proto::scripts::is_typed(bytes)
+            || asks_for_secret(&pane.terminal.lock()) { return; }
+        pane.cancel_layout_commands();
+        self.toast(crate::i18n::t("Layout commands were skipped: typing ended the login script").into(), TOAST);
+    }
+
+    pub fn await_login(&mut self, pane: PaneId) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        let pane = self.panes.get_mut(&pane)?;
+        let scripted = pane.profile.stream.as_ref().and_then(|stream| stream.login.as_ref()).is_some_and(|steps| !steps.is_empty());
+        pane.login = scripted.then(Default::default);
+        pane.login.clone()
+    }
+
     pub(crate) fn submit_layout(&mut self, request: Request, values: BTreeMap<String,String>) {
         if request.profile.layout.as_ref().is_some_and(|l| l.options().worktree) {
             let folder = values.get("folder").cloned().unwrap_or_default();
@@ -217,7 +240,7 @@ impl App {
             let integrated = pane.profile.shell_integration.unwrap_or(pane.profile.is_local() && self.config.terminal.shell_integration);
             let wait = Duration::from_secs(if integrated { 10 } else { 1 });
             if !prompt && now < *pane.layout_due.get_or_insert(now + wait) { continue; }
-            if t.private_input() || self.ssh_auth.contains_key(&id) || aster_proto::prompt::is_password_prompt(&t.prompt_line().0) {
+            if self.ssh_auth.contains_key(&id) || asks_for_secret(&t) {
                 pane.layout_due = Some(now + Duration::from_millis(250));
                 continue;
             }

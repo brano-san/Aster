@@ -77,6 +77,64 @@ fn layout_waits_for_integration_and_retries_after_private_input() {
     }
 }
 
+fn scripted_layout_pane() -> (App, PaneId, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    use crate::profile::{LoginStep, Stream};
+    let step = |expect: &str| LoginStep { expect: expect.into(), send: "x".into(), ..Default::default() };
+    let stream = Stream { login: Some(vec![step("login:"), step("password:")]), ..Default::default() };
+    let profile = Profile { socket: Some("telnet://host:23".into()), stream: Some(stream), ..Profile::new("device", "Device", "", &[]) };
+    let mut app = App::new(Default::default(), vec![profile], true, None, std::sync::Arc::new(|| {}));
+    app.open_default_tab();
+    let id = app.focused_pane().unwrap();
+    let login = app.await_login(id).unwrap();
+    let pane = app.panes.get_mut(&id).unwrap();
+    pane.pending = None;
+    pane.layout_commands.push("build".into());
+    app.take_effects();
+    (app, id, login)
+}
+
+fn typed(app: &mut App) -> String {
+    app.take_effects().into_iter().filter_map(|effect| if let Effect::Write { bytes, .. } = effect { Some(String::from_utf8(bytes).unwrap()) } else { None }).collect()
+}
+
+#[test]
+fn layout_commands_wait_for_the_end_of_the_login_script() {
+    let (mut app, id, login) = scripted_layout_pane();
+    let now = app.clock();
+    for seconds in [0, 1, 2] { app.start_layout_commands(now + Duration::from_secs(seconds)); }
+    assert_eq!(typed(&mut app), "");
+    assert_eq!(app.panes[&id].layout_commands, ["build"]);
+    login.store(true, std::sync::atomic::Ordering::Release);
+    app.start_layout_commands(now + Duration::from_secs(3));
+    assert_eq!(typed(&mut app), "");
+    app.start_layout_commands(now + Duration::from_secs(4));
+    assert_eq!(typed(&mut app), "build\r");
+}
+
+#[test]
+fn typing_during_the_login_script_drops_the_layout_commands() {
+    for (keys, kept) in [("\r", true), ("s", false)] {
+        let (mut app, id, login) = scripted_layout_pane();
+        let now = app.clock();
+        app.write(id, keys.as_bytes().to_vec());
+        login.store(true, std::sync::atomic::Ordering::Release);
+        for seconds in [0, 1] { app.start_layout_commands(now + Duration::from_secs(seconds)); }
+        assert_eq!(typed(&mut app), format!("{keys}{}", if kept { "build\r" } else { "" }));
+        assert_eq!(app.tab_toast.is_some(), !kept);
+    }
+}
+
+#[test]
+fn answers_to_login_questions_keep_the_layout_commands() {
+    for connecting in [true, false] {
+        let (mut app, id, _login) = scripted_layout_pane();
+        app.panes.get_mut(&id).unwrap().ssh_connecting = connecting;
+        app.terminal(id).unwrap().lock().feed(if connecting { b"Login as: " } else { b"Password: " });
+        app.write(id, b"secret".to_vec());
+        assert_eq!(app.panes[&id].layout_commands, ["build"]);
+    }
+}
+
 #[test]
 fn command_placeholders_handle_already_quoted_words_and_each_shell() {
     let values = [("v".into(), "a'b | run".into())].into_iter().collect();

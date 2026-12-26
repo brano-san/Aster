@@ -103,6 +103,7 @@
 "Worktree creation timed out. Check the directory and branch before retrying." = "Время создания рабочего дерева истекло. Перед повтором проверьте, остались ли папка и ветка."
 "Could not create layout worktree: {error}" = "Не удалось создать рабочее дерево для раскладки: {error}"
 "Choose a repository folder and a valid branch name" = "Укажите папку репозитория и допустимое имя ветки"
+"Layout commands were skipped: typing ended the login script" = "Команды раскладки пропущены: ввод завершил сценарий входа"
 "Layout profile unavailable: {id}" = "Профиль раскладки недоступен: {id}"
 "Clipboard and mouse" = "Буфер обмена и мышь"
 "Search" = "Поиск"
