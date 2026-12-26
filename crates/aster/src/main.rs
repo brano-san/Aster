@@ -132,7 +132,10 @@ fn load_config(path: &Path) -> StartupConfig {
         }
         Err(error) => loaded.error = Some(error.to_string()),
     }
-    if let Some(error) = &loaded.error { tracing::error!("{}: {error}", path.display()); }
+    if let Some(error) = &loaded.error {
+        tracing::error!("{}: {error}", path.display());
+        loaded.config.terminal.remember_closed_tabs = true;
+    }
     loaded
 }
 

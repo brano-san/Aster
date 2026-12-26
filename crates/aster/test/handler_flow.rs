@@ -26,13 +26,15 @@ struct Bench {
 impl Bench {
     fn new() -> Self { Self::start(false, None) }
 
-    fn start(locked: bool, session: Option<&str>) -> Self {
+    fn start(locked: bool, session: Option<&str>) -> Self { Self::configured(Config::default(), locked, session) }
+
+    fn configured(config: Config, locked: bool, session: Option<&str>) -> Self {
         let dir = TestDir::new("handler");
         if let Some(text) = session { std::fs::write(dir.join("session.json"), text).unwrap(); }
         let shell = Shell::install();
         std::fs::write(dir.join("config.toml"), Config::default().to_text()).unwrap();
         let startup = crate::crash::ExtensionStartup::new(true, false);
-        let (handler, workers) = Handler::new(Some(dir.as_path()), Config::default(), Idle, locked, false, startup, || {}).unwrap();
+        let (handler, workers) = Handler::new(Some(dir.as_path()), config, Idle, locked, false, startup, || {}).unwrap();
         Self { handler, _workers: Running(Some(workers)), shell, dir }
     }
 
@@ -408,6 +410,33 @@ fn tabs_opened_during_the_exit_question_are_saved_with_the_windows_closed_before
     bench.close(&second);
     bench.handler.destroyed(&second);
     assert_eq!(bench.saved_tabs(), [1, 2]);
+}
+
+#[test]
+fn closed_tabs_survive_a_start_with_a_broken_config() {
+    let mut config = Config::default();
+    config.terminal.remember_closed_tabs = true;
+    let saved = {
+        let mut bench = Bench::start(false, None);
+        bench.handler.apply_config(config);
+        let window = bench.open(1);
+        bench.app(&window).open_default_tab();
+        bench.app(&window).run(aster_core::keymap::Action::CloseTab);
+        bench.close(&window);
+        assert_eq!(bench.saved_tabs(), [1]);
+        assert_eq!(bench.session().windows[0].closed.len(), 1);
+        std::fs::read_to_string(bench.dir.join("session.json")).unwrap()
+    };
+    let folder = TestDir::new("broken");
+    let path = folder.join("config.toml");
+    std::fs::write(&path, "terminal = [").unwrap();
+    let loaded = crate::load_config(&path);
+    assert!(loaded.error.is_some());
+    let mut bench = Bench::configured(loaded.config, false, Some(&saved));
+    let window = bench.open(1);
+    bench.close(&window);
+    assert_eq!(bench.saved_tabs(), [1]);
+    assert_eq!(bench.session().windows[0].closed.len(), 1);
 }
 
 #[derive(Default)]
