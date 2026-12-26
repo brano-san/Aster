@@ -495,10 +495,10 @@ impl App {
         let Some(notice) = self.update_notice.as_mut() else { return false };
         let Some(focus) = notice.focus else { return false };
         self.dirty = true;
-        if mods.ctrl || mods.alt || mods.meta {
+        if mods.ctrl || mods.alt || mods.meta || self.keymap.is_pending() {
+            self.swallow_chord = Some(key);
             if let Outcome::Action(action) = self.keymap.press(Chord { key, mods }) {
                 notice.focus = None;
-                self.swallow_chord = Some(key);
                 self.run_shortcut(action, mods);
             }
             return true;

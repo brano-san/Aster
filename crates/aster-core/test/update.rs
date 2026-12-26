@@ -169,6 +169,21 @@ mod notice {
     }
 
     #[test]
+    fn a_two_step_shortcut_finishes_while_the_notice_has_the_focus() {
+        use crate::input::{Key, Mods};
+        use crate::support::press;
+        let (mut a, mut g) = app();
+        a.set_config(Config::parse("[hotkeys]\nsettings = ['Ctrl+F12 A']\n").unwrap());
+        a.on_update(UpdateEvent::Checked { manual: false, found: Ok(Some(release(""))) });
+        a.frame(&mut g, false);
+        a.run(crate::keymap::Action::UpdateNotice);
+        assert!(!a.settings_open());
+        press(&mut a, Key::F(12), Mods { ctrl: true, ..Mods::NONE });
+        press(&mut a, Key::Char('A'), Mods::NONE);
+        assert!(a.settings_open() && !a.keymap.is_pending());
+    }
+
+    #[test]
     fn the_notice_is_operated_from_the_keyboard_and_keeps_keys_from_the_shell() {
         use crate::input::{Key, Mods};
         use crate::support::{press, typed};
