@@ -105,6 +105,7 @@ pub enum Issue {
     StrongTag,
     Transport,
     Io(String),
+    Denied(String),
     Snapshot(String),
 }
 
@@ -129,7 +130,7 @@ impl Issue {
             Self::Missing => t("The configuration snapshot no longer exists").into(),
             Self::Changed => t("The local configuration changed during sync. Try again.").into(),
             Self::StoreChanged => t("The snapshot changed in the store during sync. Try again.").into(),
-            Self::Io(error) => tf("Cannot access the sync store: {error}", &[("error", error)]),
+            Self::Io(error) | Self::Denied(error) => tf("Cannot access the sync store: {error}", &[("error", error)]),
             Self::Snapshot(error) => error.clone(),
         }
     }
@@ -137,7 +138,10 @@ impl Issue {
 
 impl From<std::io::Error> for Issue {
     fn from(error: std::io::Error) -> Self {
-        Self::Io(error.to_string())
+        match error.kind() {
+            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem => Self::Denied(error.to_string()),
+            _ => Self::Io(error.to_string()),
+        }
     }
 }
 

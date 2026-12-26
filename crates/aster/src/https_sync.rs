@@ -188,7 +188,7 @@ fn pass(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machine: 
         _ => return Err(Issue::Changed),
     };
     let waiting = operation == Operation::Automatic && remote.is_some() && direction == sync::Direction::Upload && plan.waiting();
-    let mut refused = waiting && tag.is_some() && base.is_some_and(|base| base.refused && base.tag == tag && base.saved.is_some_and(|saved| now.abs_diff(saved) < 3600));
+    let mut refused = waiting && tag.is_some() && base.is_some_and(|base| base.tag == tag && crate::sync::withheld(base.refused, base.saved, now));
     let direction = if refused || waiting && tag.is_none() { sync::Direction::Nothing } else { direction };
     let mut unpublished = false;
     let (merged, sections) = match direction {
@@ -211,7 +211,7 @@ fn pass(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machine: 
             let known = remember(&local, &sections)?;
             save(&sent_path, &Sent { text: digest(&snapshot), local: mark(&local, Some(&sections))?, target: target(prefs), sections: Some(sections), place: place.clone(), known })?;
             let written = write(&request, &snapshot, expected);
-            refused = waiting && matches!(written, Err(Issue::Http(403 | 405)));
+            refused = waiting && crate::sync::declined(&written);
             if refused { (plan.kept, plan.agreed) } else {
                 tag = written?;
                 (plan.kept, plan.announced)

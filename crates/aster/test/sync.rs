@@ -134,7 +134,7 @@ fn inactive_address_change_keeps_content_baseline() {
         let mut prefs = Preferences { backend, folder: "store".into(), repository: "repo".into(), ..Default::default() };
         let original = prefs.clone();
         let target = baseline_target(&prefs, "Shared");
-        let encode = |target| serde_json::to_string(&Baseline { target, local: 1, remote: Some(2), saved: None, sections: Some(Default::default()), place: None, known: Default::default() }).unwrap();
+        let encode = |target| serde_json::to_string(&Baseline { target, local: 1, remote: Some(2), saved: None, sections: Some(Default::default()), place: None, known: Default::default(), refused: false }).unwrap();
         let legacy = encode(fingerprint((backend, "store", "repo", "Shared", &prefs.parts)));
         assert!(matching_baseline(&legacy, &prefs, "Shared", target).is_some());
         if backend == Backend::Folder { prefs.repository.clear(); } else { prefs.folder.clear(); }
@@ -165,7 +165,7 @@ fn unknown_baseline_never_overwrites_older_remote_snapshot() {
         let remote = sync::extract_at("[appearance]\nopacity = 0.8\n", &[Part::Appearance], "Laptop", 10).unwrap();
         store.write("Shared", &remote, true, "Laptop").unwrap();
         let target = baseline_target(&config.sync, "Shared") ^ 1;
-        let state = serde_json::to_string(&Baseline { target, local: 1, remote: None, saved: None, sections: Some(Default::default()), place: None, known: Default::default() }).unwrap();
+        let state = serde_json::to_string(&Baseline { target, local: 1, remote: None, saved: None, sections: Some(Default::default()), place: None, known: Default::default(), refused: false }).unwrap();
         fs::write(dir.0.join("sync-state.json"), if invalid { "{" } else { &state }).unwrap();
         let report = perform(&path, &access, "Desk", &config.sync, Operation::Automatic).unwrap();
         assert!(report.applied && report.conflict.is_some());
@@ -994,7 +994,7 @@ fn the_first_pass_with_a_section_list_loses_nothing_on_either_machine() {
         fs::write(&path, &text).unwrap();
         let old = sync::extract_at(&text, &parts, "", 0).unwrap();
         store.write("Shared", &old, true, "Laptop").unwrap();
-        let base = Baseline { target: baseline_target(&config.sync, "Shared"), local: fingerprint(&old), remote: Some(fingerprint(&old)), saved: Some(3), sections: None, place: None, known: Default::default() };
+        let base = Baseline { target: baseline_target(&config.sync, "Shared"), local: fingerprint(&old), remote: Some(fingerprint(&old)), saved: Some(3), sections: None, place: None, known: Default::default(), refused: false };
         write_baseline(&dir.0.join("sync-state.json"), &base).unwrap();
         let id = fingerprint(&old).to_string();
         let laptop = |text: &str| sync::Plan::new(text, Some(sync::Snapshot { text: &old, id: &id }), &parts, Some(sync::Base { sections: None, snapshot: &id }), None, "laptop").unwrap().snapshot("Laptop", 10).unwrap();
@@ -1034,4 +1034,27 @@ fn a_chosen_snapshot_keeps_a_section_until_both_sides_have_agreed_on_it() {
         let saved = Config::parse(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!((saved.terminal.font_size, saved.snippets.contains_key("mine")), (20.0, kept));
     }
+}
+
+#[test]
+fn a_waiting_snapshot_pushed_after_another_machine_changes_nothing_in_the_clone() {
+    let Some((_dir, remote, home)) = git_fixture() else { return };
+    let other = home.with_file_name("other");
+    fs::create_dir(&other).unwrap();
+    let address = remote.to_string_lossy().into_owned();
+    let open = |home: &Path| Store::git(home, &address).unwrap();
+    let [first, second, third] = [10, 11, 12].map(|saved| sync::extract_at("", &[], "desk", saved).unwrap());
+    for home in [&home, &other] { set_identity(&open(home), "Aster Test"); }
+    open(&home).write("Shared", &first, true, "desk").unwrap();
+    let store = open(&home);
+    open(&other).write("Shared", &second, false, "travel").unwrap();
+    let head = git_head(&home.join("sync-repo"), "HEAD").unwrap();
+    assert_eq!(store.offer("Shared", &third, "desk", Some(&first)), Err(Issue::StoreChanged));
+    assert_eq!(git_head(&home.join("sync-repo"), "HEAD").unwrap(), head);
+    assert_eq!(store.read("Shared").unwrap(), Some(first));
+    let store = open(&home);
+    assert_eq!(store.read("Shared").unwrap().as_ref(), Some(&second));
+    store.offer("Shared", &third, "desk", Some(&second)).unwrap();
+    assert_eq!([open(&home), open(&other)].map(|store| store.read("Shared").unwrap()), [Some(third.clone()), Some(third)]);
+    assert!(!home.join("sync-repo/.git/aster-offer").exists());
 }

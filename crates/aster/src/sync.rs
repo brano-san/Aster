@@ -86,7 +86,13 @@ struct Baseline {
     place: Option<u64>,
     #[serde(default)]
     known: sync::Known,
+    #[serde(default)]
+    refused: bool,
 }
+
+pub(crate) fn withheld(refused: bool, saved: Option<u64>, now: u64) -> bool { refused && saved.is_some_and(|saved| now.abs_diff(saved) < 3600) }
+
+pub(crate) fn declined<T>(written: &Result<T, Issue>) -> bool { matches!(written, Err(Issue::Http(403 | 405) | Issue::Denied(_) | Issue::Git("push"))) }
 
 fn write_baseline(path: &Path, base: &Baseline) -> Result<(), Issue> {
     atomic_write(path, &serde_json::to_string(base).map_err(|_| Issue::Unavailable)?)
@@ -177,28 +183,31 @@ fn pass(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machine: 
     let place = Some(baseline_target(&Preferences { parts: Vec::new(), ..preferences.clone() }, primary));
     let (state_text, sent_text) = (read(&state_path)?, read(&sent_path)?);
     let delivered = |sent: &Baseline| sent.remote.is_some() && sent.remote == stored.as_deref().map(fingerprint);
-    let baseline = state_text.as_deref().and_then(|text| matching_baseline(text, preferences, primary, target));
-    let sent = sent_text.as_deref().and_then(|text| matching_baseline(text, preferences, primary, target)).filter(delivered);
-    let recorded = |text: Option<&str>| serde_json::from_str::<Baseline>(text?).ok().filter(|base| base.place == place);
-    let known = recorded(sent_text.as_deref()).filter(delivered).or_else(|| recorded(state_text.as_deref())).map(|base| base.known);
-    let base = sent.as_ref().or(baseline.as_ref());
+    let recorded = |text: Option<String>| text.and_then(|text| matching_baseline(&text, preferences, primary, target).map(|base| Baseline { target, ..base })
+        .or_else(|| serde_json::from_str::<Baseline>(&text).ok().filter(|base| base.place == place)));
+    let sent = recorded(sent_text).filter(delivered);
+    let received = sent.is_some();
+    let record = sent.or_else(|| recorded(state_text));
+    let base = record.as_ref().filter(|base| base.target == target);
+    let known = record.as_ref().filter(|base| base.place == place).map(|base| &base.known);
+    let accepted = matches!(operation, Operation::Download(_));
     let origin = new_origin();
     let mark = |text: &str, sections: Option<&sync::Sections>| sync::extract_agreed(text, parts, sections).map(fingerprint).map_err(Issue::Snapshot);
     let ids = [stored.as_deref().map(fingerprint), base.and_then(|base| base.remote)].map(|id| id.map(|id| id.to_string()).unwrap_or_default());
-    let remember = |text: &str, sections: &sync::Sections| sync::remember(text, parts, sections, known.as_ref(), false).map_err(Issue::Snapshot);
+    let remember = |text: &str, sections: &sync::Sections| sync::remember(text, parts, sections, known, accepted).map_err(Issue::Snapshot);
     let agreed = base.map(|base| sync::Base { sections: base.sections.as_ref(), snapshot: &ids[1] });
-    let plan = |remote: Option<&str>| sync::Plan::new(&local, remote.map(|text| sync::Snapshot { text, id: &ids[0] }), parts, agreed, known.as_ref(), &origin).map_err(Issue::Snapshot);
+    let plan = |remote: Option<&str>| sync::Plan::new(&local, remote.map(|text| sync::Snapshot { text, id: &ids[0] }), parts, agreed, known, &origin).map_err(Issue::Snapshot);
     let full = |replaced: Option<&str>| sync::full_snapshot(&local, replaced, parts, &origin, machine, now).map_err(Issue::Snapshot);
     let send = |plan: &sync::Plan| {
         let snapshot = plan.snapshot(machine, now).map_err(Issue::Snapshot)?;
-        if let Some(sent) = &sent { write_baseline(&state_path, &Baseline { target, ..sent.clone() })?; }
+        if let Some(sent) = record.as_ref().filter(|_| received) { write_baseline(&state_path, sent)?; }
         let sections = plan.sent();
         let known = remember(&local, &sections)?;
-        write_baseline(&sent_path, &Baseline { target, local: mark(&local, Some(&sections))?, remote: Some(fingerprint(&snapshot)), saved: Some(now), sections: Some(sections), place, known })?;
+        write_baseline(&sent_path, &Baseline { target, local: mark(&local, Some(&sections))?, remote: Some(fingerprint(&snapshot)), saved: Some(now), sections: Some(sections), place, known, refused: false })?;
         Ok::<_, Issue>(snapshot)
     };
     let mut current_remote = stored.as_deref().map(fingerprint);
-    let mut unpublished = false;
+    let (mut unpublished, mut refused) = (false, false);
     let (merged, sections) = match operation {
         Operation::Automatic => {
             let plan = plan(stored.as_deref())?;
@@ -208,18 +217,25 @@ fn pass(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machine: 
             } else {
                 sync::decide(edited.unwrap_or(false) || plan.unpublished, false)
             };
-            match direction {
+            let waiting = stored.is_some() && direction == Direction::Upload && plan.waiting();
+            refused = waiting && base.is_some_and(|base| base.remote == current_remote && withheld(base.refused, base.saved, now));
+            match if refused { Direction::Nothing } else { direction } {
                 Direction::Nothing => {
-                    let quiet = baseline.is_some_and(|base| edited == Some(false) && base.remote == current_remote && base.place == place && base.sections.as_ref() == Some(&plan.agreed));
+                    let quiet = !received && base.is_some_and(|base| edited == Some(false) && base.remote == current_remote && base.place == place && base.sections.as_ref() == Some(&plan.agreed));
                     if !quiet && stored.is_some() { report.saved = Some(now); }
                     (plan.kept, plan.agreed)
                 }
                 Direction::Upload => {
                     let snapshot = send(&plan)?;
-                    store.write_snapshot(primary, &snapshot, false, machine, Some(stored.as_deref()))?;
-                    current_remote = Some(fingerprint(&snapshot));
+                    let written = if waiting { store.offer(primary, &snapshot, machine, stored.as_deref()) }
+                        else { store.write_snapshot(primary, &snapshot, false, machine, Some(stored.as_deref())) };
                     report.saved = Some(now);
-                    (plan.kept, plan.announced)
+                    refused = waiting && declined(&written);
+                    if refused { (plan.kept, plan.agreed) } else {
+                        written?;
+                        current_remote = Some(fingerprint(&snapshot));
+                        (plan.kept, plan.announced)
+                    }
                 }
                 Direction::Conflict | Direction::Download => {
                     if direction == Direction::Conflict {
@@ -272,7 +288,7 @@ fn pass(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machine: 
         })?;
         if current_remote.is_some() {
             let known = remember(&merged, &sections)?;
-            let base = Baseline { target, local: mark(&merged, Some(&sections))?, remote: current_remote, saved: Some(saved), sections: Some(sections), place, known };
+            let base = Baseline { target, local: mark(&merged, Some(&sections))?, remote: current_remote, saved: Some(saved), sections: Some(sections), place, known, refused };
             write_baseline(&state_path, &base)?;
             match fs::remove_file(&sent_path) {
                 Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
@@ -330,6 +346,9 @@ pub(crate) fn local_hostname() -> Option<String> {
 }
 
 fn git<I, S>(dir: &Path, operation: &'static str, args: I) -> Result<Output, Issue>
+where I: IntoIterator<Item = S>, S: AsRef<std::ffi::OsStr> { git_indexed(dir, None, operation, args) }
+
+fn git_indexed<I, S>(dir: &Path, index: Option<&Path>, operation: &'static str, args: I) -> Result<Output, Issue>
 where I: IntoIterator<Item = S>, S: AsRef<std::ffi::OsStr> {
     #[cfg(windows)]
     use aster_platform_windows::Windows as Native;
@@ -339,6 +358,7 @@ where I: IntoIterator<Item = S>, S: AsRef<std::ffi::OsStr> {
     command.args(["-c", "protocol.ext.allow=never", "-c", "core.hooksPath=/dev/null", "-c", "core.autocrlf=false"])
         .args(args).env("GIT_TERMINAL_PROMPT", "0");
     for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"] { command.env_remove(key); }
+    if let Some(index) = index { command.env("GIT_INDEX_FILE", index); }
     crate::command_output::run::<Native>(command).map_err(|error| if error.kind() == io::ErrorKind::NotFound { Issue::GitMissing } else { Issue::Git(operation) })
 }
 
@@ -428,6 +448,25 @@ fn record(root: &Path, pathspec: &str, message: &str) -> Result<(), Issue> {
     let staged = git_ok(root, "diff", ["diff", "--cached", "--name-only", "--", pathspec])?;
     if !staged.stdout.is_empty() { git_ok(root, "commit", ["commit", "--only", "-m", message, "--", pathspec])?; }
     Ok(())
+}
+
+fn push_aside(root: &Path, staging: &Path, file: &str, text: &str, message: &str) -> Result<String, Issue> {
+    fs::create_dir(staging)?;
+    let (draft, index) = (staging.join("snapshot"), staging.join("index"));
+    fs::write(&draft, text)?;
+    let run = |args: &[&str]| {
+        let output = git_indexed(root, Some(&index), "push", args)?;
+        if output.status.success() { Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned()) } else { Err(Issue::Git("push")) }
+    };
+    let blob = run(&["hash-object", "-w", "--path", file, "--", &draft.to_string_lossy()])?;
+    run(&["read-tree", "HEAD"])?;
+    run(&["update-index", "--add", "--cacheinfo", &format!("100644,{blob},{file}")])?;
+    let tree = run(&["write-tree"])?;
+    let commit = run(&["commit-tree", "-p", "HEAD", "-m", message, &tree])?;
+    let branch = run(&["branch", "--show-current"])?;
+    let pushed = git(root, "push", ["push", "--porcelain", "origin", &format!("{commit}:refs/heads/{branch}")])?;
+    if pushed.status.success() { return Ok(commit); }
+    Err(if String::from_utf8_lossy(&pushed.stdout).contains("\t[rejected]") { Issue::StoreChanged } else { Issue::Git("push") })
 }
 
 fn finish_changes(root: &Path) -> Result<(), Issue> {
@@ -702,6 +741,17 @@ impl Store {
         crate::command_output::check().map_err(|_| Issue::Changed)?;
         if existing.as_deref() != Some(text) { atomic_write(&path, text)?; }
         self.publish(name, machine, existing.as_deref())
+    }
+
+    fn offer(&self, name: &str, text: &str, machine: &str, expected: Option<&str>) -> Result<(), Issue> {
+        if !self.git { return self.write_snapshot(name, text, false, machine, Some(expected)); }
+        let root = self.root.parent().ok_or(Issue::StorePath)?;
+        let staging = root.join(".git").join("aster-offer");
+        if staging.try_exists()? { fs::remove_dir_all(&staging)?; }
+        let pushed = push_aside(root, &staging, &format!("{STORE_DIR}/{name}.toml"), text, &format!("{machine}: {name}"));
+        if let Err(error) = fs::remove_dir_all(&staging) { tracing::warn!("sync staging folder: {error}"); }
+        git_ok(root, "merge", ["merge", "--ff-only", "--quiet", &pushed?])?;
+        Ok(())
     }
 
     fn delete(&self, name: &str, machine: &str) -> Result<(), Issue> {
