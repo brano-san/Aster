@@ -1,0 +1,52 @@
+use super::*;
+
+fn plain(cols: usize, rows: usize, scrollback: usize) -> Terminal {
+    let mut t = Terminal::new(Size::new(cols, rows), Options { scrollback, ..Options::default() }, Arc::new(|_| {}));
+    t.set_cell_pixels(8, 16);
+    t.configure_images(true, 4);
+    t
+}
+
+fn finishes(work: impl FnOnce() + Send + 'static) -> bool {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || { work(); let _ = tx.send(()); });
+    rx.recv_timeout(std::time::Duration::from_secs(3)).is_ok()
+}
+
+fn half_wide(resized: bool) -> (Terminal, u64) {
+    let mut t = plain(if resized { 10 } else { 4 }, 4, 10);
+    t.feed("\x1b]133;C\x07eab界".as_bytes());
+    if resized { t.resize(Size::new(4, 4)); } else { t.feed(b"\x1b[D"); }
+    t.feed(b"\x1b]133;D;0\x07");
+    let id = t.command_history()[0].id;
+    (t, id)
+}
+
+#[test]
+fn command_search_ends_on_a_split_wide_character() {
+    let mut stuck = Vec::new();
+    for resized in [false, true] {
+        let (t, id) = half_wide(resized);
+        if !finishes(move || { let shared = FairMutex::new(t); search_index::run_scoped(&shared, "xyz", Default::default(), &std::sync::atomic::AtomicBool::new(false), Some(id), |_| {}); }) { stuck.push(("worker", resized)); }
+        let (mut t, id) = half_wide(resized);
+        if !finishes(move || { let mut found = search::Search::for_query(search::compile("xyz", Default::default()).unwrap(), "xyz", Default::default()); found.command = Some(id); t.search = Some(found); t.search_status(); }) { stuck.push(("refresh", resized)); }
+    }
+    assert!(stuck.is_empty(), "{stuck:?}");
+}
+
+#[test]
+fn hostile_input_stays_bounded() {
+    let mut t = plain(80, 24, 1000);
+    let block = vec![b'A'; 1 << 20];
+    for start in [&b"\x1b]2;"[..], b"\x1bP+q", b"\x1bPq", b"\x1b_G", b"\x1b_Ga=T,f=24,s=9,v=9;", b"\x1b]1337;File=inline=1:", b"\x1b]8;;http://"] {
+        t.feed(start);
+        for _ in 0..6 { t.feed(&block); }
+        assert!(t.image_memory() <= 4 << 20);
+        t.feed(b"\x1b\\\x18\x1b[0mok");
+        assert!(t.title().is_none_or(|title| title.len() < 1 << 16));
+    }
+    for i in 0..3000u32 { t.feed(format!("\x1b_Ga=T,f=24,s=1,v=1,i={},p={},q=2;AQID\x1b\\", i % 1500 + 1, i).as_bytes()); }
+    assert!(t.visible_images().count() <= 1024 && t.image_memory() <= 4 << 20);
+    for i in 0..500u32 { t.feed(format!("\x1b]1337;SetUserVar=k{i}=YWI=\x07").as_bytes()); }
+    assert!(t.user_vars().len() <= 64);
+}

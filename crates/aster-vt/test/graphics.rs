@@ -738,3 +738,19 @@ fn alternate_images_follow_text_scrolled_out_by_a_shorter_window() {
     assert_eq!(t.screen_text(), "mark");
     assert_eq!(t.visible_images().map(|image| (image.row,image.column)).collect::<Vec<_>>(), [(0,4)]);
 }
+
+pub(crate) fn dump(t: &Terminal) -> Vec<String> {
+    let g = &t.graphics;
+    let index = |key| g.sources.iter().position(|s| s.key == key);
+    let mut out: Vec<String> = g.sources.iter().map(|s| format!("source {} virtuals {}", s.id, s.virtuals.len())).collect();
+    for (i, s) in g.screens.iter().enumerate() {
+        for p in &s.placements { out.push(format!("place {i} source {:?} p{} at {},{} cells {:?} px {:?} left {} written {:?} z {}", index(p.key), p.placement, p.row, p.column, p.cells, p.pixels, p.remaining, p.written, p.region.z)); }
+    }
+    out.push(format!("partial {:?}", g.partial.as_ref().map(|p| p.1.len())));
+    out
+}
+
+pub(crate) fn feed_frozen(shared: &crate::FairMutex<Terminal>, bytes: &[u8], at: std::time::Instant) {
+    let cancel = AtomicBool::new(false);
+    Terminal::feed_shared_timed(shared, bytes, |_, _| {}, |job| Some(job.decode(&cancel)), || at);
+}

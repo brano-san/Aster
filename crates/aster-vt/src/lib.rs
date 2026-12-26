@@ -1372,3 +1372,11 @@ mod fixture_tests;
 #[cfg(test)]
 #[path = "../test/randomised.rs"]
 mod randomised;
+
+#[cfg(test)]
+#[path = "../test/model.rs"]
+mod model;
+
+#[cfg(test)]
+#[path = "../test/model_regressions.rs"]
+mod model_regressions;

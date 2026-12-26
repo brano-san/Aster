@@ -880,4 +880,4 @@ impl Terminal {
 
 #[cfg(test)]
 #[path = "../test/graphics.rs"]
-mod tests;
+pub(crate) mod tests;

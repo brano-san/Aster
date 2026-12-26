@@ -17,8 +17,18 @@ pub(crate) struct Matches<'a, T> {
 impl<'a, T> Matches<'a, T> {
     pub fn new(start: Point, end: Point, direction: Direction, term: &'a Term<T>, regex: &'a mut RegexSearch) -> Self {
         let mut matches = Self { term, regex, direction, point: start, stop: end, end, done: false };
+        if !matches.passed(end) { matches.end = matches.whole_end(); }
         matches.bound();
         matches
+    }
+
+    fn whole_end(&self) -> Point {
+        let spacer = self.term.grid()[self.end].flags.contains(Flags::LEADING_WIDE_CHAR_SPACER);
+        match self.direction {
+            Direction::Right if spacer && self.end.line < self.term.bottommost_line() => self.end.sub(self.term, Boundary::Grid, 1),
+            Direction::Right if spacer => self.end,
+            direction => self.term.expand_wide(self.end, direction),
+        }
     }
 
     fn separated(&self, line: i32) -> bool {

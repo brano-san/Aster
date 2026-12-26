@@ -79,3 +79,41 @@ fn saved_snapshot_cleans_outside_the_lock_and_preserves_mark_order() {
     assert!(!lines.join("").contains("hidden"));
     assert!(lines.join("").contains("73616665"));
 }
+
+pub(crate) fn dump(t: &Terminal, input: bool) -> Vec<String> {
+    let m = &t.marks;
+    let p = |p: Position| (p.row - m.base, p.column);
+    let mut out: Vec<String> = m.prompts.iter().map(|x| format!("prompt {:?}", p(*x))).collect();
+    out.push(format!("input {:?} open {} redraw {:?} last {} integrated {} serial {}", m.input.map(p), m.prompt_open, m.redraw_prompt.map(p), m.last_id, m.integrated, m.prompt_serial));
+    if input { out.push(format!("end {:?} right {:?}", m.input_end.map(p), m.right_prompt.map(p))); }
+    if let Some(r) = &m.running { out.push(format!("running {:?} {:?} {:?} {:?}", r.input.map(p), r.output.map(p), r.command, r.oversized)); }
+    for (id, c) in &m.commands { out.push(format!("command {id} {:?} {:?}..{:?} {:?} {:?} {:?}", c.input.map(p), p(c.range.start), p(c.range.end), c.command, c.preview, c.status)); }
+    out.push(format!("matches {:?}", m.matches.values().map(|x| p(*x)).collect::<Vec<_>>()));
+    out
+}
+
+pub(crate) fn consistent(t: &Terminal) {
+    let m = &t.marks;
+    let mut start = BTreeSet::new();
+    let mut end = BTreeSet::new();
+    let mut input = BTreeSet::new();
+    let mut failures = BTreeSet::new();
+    let mut bytes = 0;
+    for (&id, c) in &m.commands {
+        start.insert((c.range.start, id));
+        end.insert((c.range.end.row, id));
+        if let Some(p) = c.input { input.insert((p.row, id)); assert!(p <= c.range.start); }
+        if c.status.is_some_and(|s| s != 0) { failures.insert((c.range.start, id)); }
+        assert!(c.range.start <= c.range.end);
+        bytes += c.bytes();
+    }
+    assert!(m.commands_by_start == start && m.commands_by_end == end && m.commands_by_input == input && m.failures == failures && bytes == m.command_bytes);
+    assert_eq!(m.matches.len(), m.match_rows.len());
+    if t.mode().contains(TermMode::ALT_SCREEN) { return; }
+    let (top, bottom) = t.buffer_lines();
+    let inside = |p: Position| (i64::from(top)..=i64::from(bottom)).contains(&(p.row - m.base)) && p.column <= t.size.cols;
+    for p in &m.prompts { assert!(inside(*p), "prompt {:?}", (p.row - m.base, p.column)); }
+    for p in m.input.iter().chain(&m.redraw_prompt) { assert!(inside(*p), "input {:?}", (p.row - m.base, p.column)); }
+    for c in m.commands.values() { assert!(inside(c.range.start) && inside(c.range.end), "command {:?}", (c.range.start.row - m.base, c.range.end.row - m.base)); }
+    if let Some(r) = m.running.as_ref().filter(|r| r.output.is_some()) { for p in r.input.iter().chain(&r.output) { assert!(inside(*p), "running {:?}", (p.row - m.base, p.column)); } }
+}

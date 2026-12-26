@@ -1010,4 +1010,4 @@ pub(crate) fn append_cell(text: &mut String, cell: &Cell) {
 
 #[cfg(test)]
 #[path = "../test/command_marks.rs"]
-mod tests;
+pub(crate) mod tests;
