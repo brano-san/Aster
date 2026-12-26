@@ -145,7 +145,7 @@ impl Fixture {
 }
 
 #[test]
-fn automatic_parts_change_does_not_replace_remote() {
+fn an_automatic_change_of_the_target_does_not_replace_the_remote() {
     for case in ["same target", "another name", "fewer parts", "no target in the state"] {
         let mut fixture = Fixture::new("https-parts");
         fixture.prefs.parts.push(sync::Part::Profiles);
@@ -164,8 +164,9 @@ fn automatic_parts_change_does_not_replace_remote() {
         fixture.save_prefs();
         fixture.set_local(0.5);
         let result = fixture.automatic();
-        if case == "same target" { result.unwrap(); } else { assert_eq!(result.err(), Some(Issue::HttpConflict(Some("\"1\"".into()))), "{case}"); }
-        assert_eq!((fixture.local(), fixture.remote()), (0.5, if case == "same target" { 0.5 } else { 0.4 }), "{case}");
+        let known = matches!(case, "same target" | "fewer parts");
+        if known { result.unwrap(); } else { assert_eq!(result.err(), Some(Issue::HttpConflict(Some("\"1\"".into()))), "{case}"); }
+        assert_eq!((fixture.local(), fixture.remote()), (0.5, if known { 0.5 } else { 0.4 }), "{case}");
     }
 }
 
@@ -237,9 +238,9 @@ fn the_first_https_pass_with_a_section_list_asks_only_about_a_real_difference() 
         std::fs::write(fixture.config(), config.to_text()).unwrap();
         let old = sync::extract_at(&config.to_text(), &fixture.prefs.parts, "", 0).unwrap();
         fixture.store(old.clone());
-        let base = Baseline { tag: Some("\"1\"".into()), local: digest(&old), target: target(&fixture.prefs), saved: Some(3), sections: None };
+        let base = Baseline { tag: Some("\"1\"".into()), local: digest(&old), target: target(&fixture.prefs), saved: Some(3), sections: None, place: String::new(), known: Default::default(), refused: false };
         save(&fixture.state(), &base).unwrap();
-        let laptop = |text: &str| sync::Plan::new(text, Some(sync::Snapshot { text: &old, id: "\"1\"" }), &fixture.prefs.parts, Some(sync::Base { sections: None, snapshot: "\"1\"" }), "laptop").unwrap().snapshot("Laptop", 10).unwrap();
+        let laptop = |text: &str| sync::Plan::new(text, Some(sync::Snapshot { text: &old, id: "\"1\"" }), &fixture.prefs.parts, Some(sync::Base { sections: None, snapshot: "\"1\"" }), None, "laptop").unwrap().snapshot("Laptop", 10).unwrap();
         if let Some(remote) = remote { fixture.store(laptop(remote)); }
         let result = fixture.automatic();
         assert_eq!(result.is_err(), conflict);
@@ -249,4 +250,58 @@ fn the_first_https_pass_with_a_section_list_asks_only_about_a_real_difference() 
         if remote.is_none() { assert!(fixture.stored.borrow().as_ref().unwrap().0.contains("thicken")); }
         if !conflict { assert!(fixture.automatic().unwrap().saved.is_none()); }
     }
+}
+
+#[test]
+fn a_section_that_cannot_be_sent_does_not_fail_every_pass_until_it_is_edited() {
+    let font = |fixture: &Fixture, opacity: f32| {
+        let mut config = aster_core::config::Config::parse(&std::fs::read_to_string(fixture.config()).unwrap()).unwrap();
+        config.font.faint_opacity = opacity;
+        std::fs::write(fixture.config(), config.to_text()).unwrap();
+    };
+    for (server, tag, status) in [("no tag", None, 200), ("weak tag", Some("W/"), 200), ("read only", Some(""), 405), ("forbidden", Some(""), 403)] {
+        let fixture = Fixture::new("https-download-only");
+        font(&fixture, 0.3);
+        fixture.set_remote(0.8);
+        let puts = std::cell::Cell::new(0);
+        let sync = |operation| exchange(&fixture.config(), &Mutex::default(), "Desk", &fixture.prefs, operation, |method, _, _| {
+            if method == "PUT" {
+                puts.set(puts.get() + 1);
+                return Ok((status, vec![], vec![]));
+            }
+            let (text, version) = fixture.stored.borrow().clone().unwrap();
+            Ok((200, tag.map(|tag| ("ETag".to_owned(), format!("{tag}\"{version}\""))).into_iter().collect(), text.into_bytes()))
+        });
+        let error = Some(if status == 200 { Issue::StrongTag } else { Issue::Http(status) });
+        sync(Operation::Download("Shared".into())).unwrap();
+        for _ in 0..3 { assert_eq!(sync(Operation::Automatic).err(), None, "{server}"); }
+        assert_eq!(puts.get(), i32::from(status != 200), "{server}");
+        fixture.set_remote(0.6);
+        for _ in 0..3 { assert_eq!(sync(Operation::Automatic).err(), None, "{server}"); }
+        assert_eq!((fixture.local(), puts.get()), (0.6, 2 * i32::from(status != 200)), "{server}");
+        font(&fixture, 0.4);
+        for _ in 0..2 { assert_eq!(sync(Operation::Automatic).err(), error, "{server}: an edit"); }
+        font(&fixture, 0.3);
+        assert_eq!(sync(Operation::Automatic).err(), None, "{server}: the edit is taken back");
+        if status != 200 {
+            let sent = puts.get();
+            let mut state: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(fixture.state()).unwrap()).unwrap();
+            state["saved"] = (state["saved"].as_u64().unwrap() - 3600).into();
+            std::fs::write(fixture.state(), state.to_string()).unwrap();
+            for _ in 0..3 { assert_eq!(sync(Operation::Automatic).err(), None, "{server}: an hour later"); }
+            assert_eq!(puts.get(), sent + 1, "{server}: an hour later");
+            fixture.set_local(0.5);
+            assert_eq!(sync(Operation::Automatic).err(), error, "{server}: an edit of an agreed section");
+        }
+    }
+}
+
+#[test]
+fn the_previous_version_reads_the_state() {
+    #[derive(Deserialize)]
+    struct Previous { tag: Option<String>, local: String, target: String, saved: Option<u64> }
+    let fixture = Fixture::new("https-previous");
+    fixture.automatic().unwrap();
+    let state: Previous = load(&fixture.state()).unwrap().unwrap().unwrap();
+    assert!(state.tag.as_deref() == Some("\"1\"") && !state.local.is_empty() && state.target == target(&fixture.prefs) && state.saved.is_some());
 }

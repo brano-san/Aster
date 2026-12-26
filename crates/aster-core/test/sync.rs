@@ -263,7 +263,7 @@ fn a_snapshot_without_the_list_touches_only_the_sections_it_knew() {
     expected["terminal"].as_table_mut().unwrap().insert("font-size".into(), Value::Float(11.0));
     expected.remove("hotkeys");
     assert_eq!(merged, expected);
-    let plan = Plan::new(RICH, Some(Snapshot { text: old, id: "old" }), &Part::ALL, Some(Base { sections: None, snapshot: "old" }), "new").unwrap();
+    let plan = Plan::new(RICH, Some(Snapshot { text: old, id: "old" }), &Part::ALL, Some(Base { sections: None, snapshot: "old" }), None, "new").unwrap();
     assert_eq!(toml::from_str::<Table>(&plan.taken).unwrap(), expected);
     assert_eq!((plan.agreed.contains_key("snippets"), plan.agreed.contains_key("vault"), plan.unpublished), (false, false, true));
 }
@@ -282,7 +282,7 @@ fn a_full_snapshot_moves_everything_but_what_belongs_to_the_machine() {
 #[test]
 fn the_first_exchange_of_new_sections_keeps_what_only_one_side_has() {
     let snapshot = |local: &str| full_snapshot(local, None, &Part::DEFAULT, "theirs", "laptop", 5).unwrap();
-    let meet = |remote: &str| Plan::new(RICH, Some(Snapshot { text: remote, id: "seen" }), &Part::DEFAULT, Some(Base { sections: None, snapshot: "seen" }), "new").unwrap();
+    let meet = |remote: &str| Plan::new(RICH, Some(Snapshot { text: remote, id: "seen" }), &Part::DEFAULT, Some(Base { sections: None, snapshot: "seen" }), None, "new").unwrap();
     let plan = meet(&snapshot("[terminal]\nfont-size = 11.0\n[quick-select]\npatterns = ['x']\n[logging]\nmode = 'raw-bytes'\nfile-name = 'a.log'"));
     assert_eq!((plan.direction(false, true), plan.direction(false, false), plan.direction(true, true)), (Direction::Download, Direction::Upload, Direction::Conflict));
     assert_eq!(plan.adopted, ["quick-select"]);
@@ -298,7 +298,7 @@ fn a_snapshot_keeps_the_labels_and_the_parts_it_had() {
     let local = "[snippets.s]\ntext = 't'\n[mouse]\n[[groups]]\nid = 'mine'\nname = 'mine'\n";
     let sent = |remote: Option<&str>| {
         let remote = remote.map(|text| Snapshot { text, id: "replaced" });
-        let snapshot = Plan::new(local, remote, &[Part::Terminal], None, "new").unwrap().snapshot("desk", 3).unwrap();
+        let snapshot = Plan::new(local, remote, &[Part::Terminal], None, None, "new").unwrap().snapshot("desk", 3).unwrap();
         let (header, values) = read_snapshot(&snapshot).unwrap();
         (header.parts.unwrap(), header.sections.unwrap().into_iter().map(|(name, origin)| format!("{name} {origin}")).collect::<Vec<_>>(), values)
     };
@@ -318,7 +318,7 @@ fn a_snapshot_keeps_the_labels_and_the_parts_it_had() {
 fn a_section_sent_anew_by_another_machine_is_met_for_the_first_time() {
     let direction = |base: Base, remote: &str, value: &str| {
         let remote = format!("[sync]\nmachine = 'laptop'\nsaved = 5\nschema = 2\nsections = {{ groups = '{remote}' }}\n{value}");
-        Plan::new("[[groups]]\nid = 'mine'\nname = 'mine'\n", Some(Snapshot { text: &remote, id: "now" }), &[Part::Profiles], Some(base), "new").unwrap().direction(false, true)
+        Plan::new("[[groups]]\nid = 'mine'\nname = 'mine'\n", Some(Snapshot { text: &remote, id: "now" }), &[Part::Profiles], Some(base), None, "new").unwrap().direction(false, true)
     };
     let theirs = "[[groups]]\nid = 'theirs'\nname = 'theirs'\n";
     let sections = Sections::from([("groups".into(), "a".into())]);
@@ -351,4 +351,31 @@ fn a_table_missing_from_the_base_is_merged_entry_by_entry() {
     let merged = rebase_settings(&base, &edited, &disk).unwrap();
     let texts: Vec<_> = merged.snippets.iter().map(|(name, snippet)| (name.as_str(), snippet.text.as_str())).collect();
     assert_eq!(texts, [("both", "edited"), ("disk", "b"), ("mine", "a")]);
+}
+
+#[test]
+fn a_part_selected_again_is_compared_with_the_values_it_was_left_with() {
+    let sealed = |fill: &str| format!("aster-vault:1:{}", fill.repeat(80));
+    let vault = |fill: &str| if fill.is_empty() { String::new() } else { format!("[vault]\nsealed = '{}'\n", sealed(fill)) };
+    let old = vault("A");
+    let snapshot = full_snapshot(&old, None, &[Part::Vault], "label", "laptop", 5).unwrap();
+    let sections = Sections::from([("vault".into(), "label".into())]);
+    let known = remember(&old, &[Part::Vault], &sections, None, true).unwrap();
+    let known = remember("[mouse]\nwheel-lines = 7\n", &[Part::Terminal], &Sections::new(), Some(&known), true).unwrap();
+    assert_eq!(["vault", "mouse", "ssh"].map(|key| known[key].0.as_str()), ["label", "", ""]);
+    assert!(!known.contains_key("profiles"));
+    let direction = |known: Option<&Known>, own: &str, origin: &str, other: &str| {
+        let remote = full_snapshot(&vault(other), None, &[Part::Vault], origin, "laptop", 5).unwrap();
+        let plan = Plan::new(&vault(own), Some(Snapshot { text: &remote, id: "now" }), &[Part::Vault], None, known, "new").unwrap();
+        (plan.direction(false, false), plan.unmet)
+    };
+    let recalled = |own: &str, other: &str| direction(Some(&known), own, "label", other).0;
+    assert_eq!([recalled("B", "A"), recalled("", "A"), recalled("A", "B"), recalled("A", "")], [Direction::Upload, Direction::Upload, Direction::Download, Direction::Download]);
+    assert_eq!([recalled("B", "C"), recalled("", "C"), recalled("B", ""), recalled("B", "B")], [Direction::Conflict, Direction::Conflict, Direction::Conflict, Direction::Nothing]);
+    for (known, origin) in [(Some(&known), "another"), (None, "label")] {
+        assert_eq!(direction(known, "B", origin, "A"), (Direction::Conflict, true));
+        assert_eq!(direction(known, "", origin, "A"), (Direction::Nothing, true));
+    }
+    let plan = Plan::new(&vault("B"), Some(Snapshot { text: &snapshot, id: "now" }), &[Part::Vault], None, Some(&known), "new").unwrap();
+    assert!(plan.snapshot("desk", 6).unwrap().contains(&sealed("B")) && plan.taken.contains(&sealed("A")) && plan.kept.contains(&sealed("B")));
 }

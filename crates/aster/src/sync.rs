@@ -82,6 +82,10 @@ struct Baseline {
     saved: Option<u64>,
     #[serde(default)]
     sections: Option<sync::Sections>,
+    #[serde(default)]
+    place: Option<u64>,
+    #[serde(default)]
+    known: sync::Known,
 }
 
 fn write_baseline(path: &Path, base: &Baseline) -> Result<(), Issue> {
@@ -170,21 +174,27 @@ fn pass(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machine: 
     let parts = &preferences.parts;
     let sent_path = dir.join("sync-pending.json");
     let stored = store.read(primary)?;
-    let baseline = read(&state_path)?.as_deref().and_then(|text| matching_baseline(text, preferences, primary, target));
-    let sent = read(&sent_path)?.as_deref().and_then(|text| matching_baseline(text, preferences, primary, target))
-        .filter(|sent| sent.remote.is_some() && sent.remote == stored.as_deref().map(fingerprint));
+    let place = Some(baseline_target(&Preferences { parts: Vec::new(), ..preferences.clone() }, primary));
+    let (state_text, sent_text) = (read(&state_path)?, read(&sent_path)?);
+    let delivered = |sent: &Baseline| sent.remote.is_some() && sent.remote == stored.as_deref().map(fingerprint);
+    let baseline = state_text.as_deref().and_then(|text| matching_baseline(text, preferences, primary, target));
+    let sent = sent_text.as_deref().and_then(|text| matching_baseline(text, preferences, primary, target)).filter(delivered);
+    let recorded = |text: Option<&str>| serde_json::from_str::<Baseline>(text?).ok().filter(|base| base.place == place);
+    let known = recorded(sent_text.as_deref()).filter(delivered).or_else(|| recorded(state_text.as_deref())).map(|base| base.known);
     let base = sent.as_ref().or(baseline.as_ref());
     let origin = new_origin();
     let mark = |text: &str, sections: Option<&sync::Sections>| sync::extract_agreed(text, parts, sections).map(fingerprint).map_err(Issue::Snapshot);
     let ids = [stored.as_deref().map(fingerprint), base.and_then(|base| base.remote)].map(|id| id.map(|id| id.to_string()).unwrap_or_default());
+    let remember = |text: &str, sections: &sync::Sections| sync::remember(text, parts, sections, known.as_ref(), false).map_err(Issue::Snapshot);
     let agreed = base.map(|base| sync::Base { sections: base.sections.as_ref(), snapshot: &ids[1] });
-    let plan = |remote: Option<&str>| sync::Plan::new(&local, remote.map(|text| sync::Snapshot { text, id: &ids[0] }), parts, agreed, &origin).map_err(Issue::Snapshot);
+    let plan = |remote: Option<&str>| sync::Plan::new(&local, remote.map(|text| sync::Snapshot { text, id: &ids[0] }), parts, agreed, known.as_ref(), &origin).map_err(Issue::Snapshot);
     let full = |replaced: Option<&str>| sync::full_snapshot(&local, replaced, parts, &origin, machine, now).map_err(Issue::Snapshot);
     let send = |plan: &sync::Plan| {
         let snapshot = plan.snapshot(machine, now).map_err(Issue::Snapshot)?;
         if let Some(sent) = &sent { write_baseline(&state_path, &Baseline { target, ..sent.clone() })?; }
         let sections = plan.sent();
-        write_baseline(&sent_path, &Baseline { target, local: mark(&local, Some(&sections))?, remote: Some(fingerprint(&snapshot)), saved: Some(now), sections: Some(sections) })?;
+        let known = remember(&local, &sections)?;
+        write_baseline(&sent_path, &Baseline { target, local: mark(&local, Some(&sections))?, remote: Some(fingerprint(&snapshot)), saved: Some(now), sections: Some(sections), place, known })?;
         Ok::<_, Issue>(snapshot)
     };
     let mut current_remote = stored.as_deref().map(fingerprint);
@@ -196,11 +206,11 @@ fn pass(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machine: 
             let direction = if stored.is_some() {
                 plan.direction(edited.unwrap_or(false), base.is_some_and(|base| base.remote != current_remote))
             } else {
-                plan.direction(edited.unwrap_or(true), false)
+                sync::decide(edited.unwrap_or(false) || plan.unpublished, false)
             };
             match direction {
                 Direction::Nothing => {
-                    let quiet = baseline.is_some_and(|base| edited == Some(false) && base.remote == current_remote && base.sections.as_ref() == Some(&plan.agreed));
+                    let quiet = baseline.is_some_and(|base| edited == Some(false) && base.remote == current_remote && base.place == place && base.sections.as_ref() == Some(&plan.agreed));
                     if !quiet && stored.is_some() { report.saved = Some(now); }
                     (plan.kept, plan.agreed)
                 }
@@ -261,7 +271,8 @@ fn pass(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machine: 
             if error.kind() == io::ErrorKind::AlreadyExists { Issue::Changed } else { error.into() }
         })?;
         if current_remote.is_some() {
-            let base = Baseline { target, local: mark(&merged, Some(&sections))?, remote: current_remote, saved: Some(saved), sections: Some(sections) };
+            let known = remember(&merged, &sections)?;
+            let base = Baseline { target, local: mark(&merged, Some(&sections))?, remote: current_remote, saved: Some(saved), sections: Some(sections), place, known };
             write_baseline(&state_path, &base)?;
             match fs::remove_file(&sent_path) {
                 Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),

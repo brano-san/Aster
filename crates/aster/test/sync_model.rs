@@ -31,8 +31,21 @@ struct Machine {
     prefs: Preferences,
     old: bool,
     met: BTreeSet<&'static str>,
-    met_as: (String, Vec<Part>),
+    met_as: String,
+    unsent: BTreeMap<&'static str, Option<String>>,
+    waiting: BTreeSet<&'static str>,
+    seen: Seen,
 }
+
+#[derive(Default)]
+struct Seen {
+    name: String,
+    snapshot: Option<String>,
+    version: Option<String>,
+    sections: BTreeMap<&'static str, Agreed>,
+}
+
+type Agreed = (Option<String>, Option<String>);
 
 struct World {
     dir: TempDir,
@@ -45,6 +58,8 @@ struct World {
     strict: bool,
     deleted: bool,
     anew: BTreeSet<String>,
+    closed: bool,
+    refusing: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -105,6 +120,15 @@ fn carried(snapshot: &Table) -> BTreeSet<String> {
     }
 }
 
+fn agreed(snapshot: &str, section: &str) -> Agreed {
+    let stored = table(snapshot);
+    let origin = match stored["sync"].get("sections") {
+        Some(sections) => sections.get(section).map(|origin| origin.as_str().unwrap().to_owned()),
+        None => carried(&stored).contains(section).then(|| hex(snapshot)),
+    };
+    (stored.get(section).map(id), origin)
+}
+
 impl World {
     fn new(backend: Backend, machines: usize) -> Self {
         let dir = TempDir::new();
@@ -120,9 +144,9 @@ impl World {
             fs::create_dir(&dir).unwrap();
             fs::write(dir.join("config.toml"), &config).unwrap();
             if backend == Backend::Git { set_identity(&Store::git(&dir, &address).unwrap(), "Aster Test"); }
-            Machine { name, dir, prefs: prefs.clone(), old: backend != Backend::Git, met: BTreeSet::new(), met_as: Default::default() }
+            Machine { name, dir, prefs: prefs.clone(), old: backend != Backend::Git, met: BTreeSet::new(), met_as: String::new(), unsent: BTreeMap::new(), waiting: BTreeSet::new(), seen: Seen::default() }
         }).collect();
-        Self { dir, backend, web: RefCell::default(), version: Cell::default(), machines, values: 0, live: BTreeSet::new(), strict: true, deleted: false, anew: BTreeSet::new() }
+        Self { dir, backend, web: RefCell::default(), version: Cell::default(), machines, values: 0, live: BTreeSet::new(), strict: true, deleted: false, anew: BTreeSet::new(), closed: false, refusing: false }
     }
 
     fn https(&self) -> bool { self.backend == Backend::Https }
@@ -191,7 +215,7 @@ impl World {
 
     fn locked(&self, machine: usize) -> bool { fs::metadata(self.config(machine)).unwrap().permissions().readonly() }
 
-    fn edit(&mut self, machine: usize, section: &str, keep: bool) {
+    fn edit(&mut self, machine: usize, section: &'static str, keep: bool) {
         if let Some(old) = self.section(machine, section) { self.live.remove(&old); }
         let added = keep.then(|| {
             self.values += 1;
@@ -201,6 +225,8 @@ impl World {
             config.remove(section);
             if let Some(id) = &added { config.insert(section.into(), value(section, id)); }
         });
+        self.machines[machine].unsent.insert(section, added.clone());
+        self.machines[machine].waiting.remove(section);
         self.live.extend(added);
     }
 
@@ -238,7 +264,7 @@ impl World {
         if !self.anew.contains(&name) { return; }
         for other in 0..self.machines.len() {
             if !self.https() && self.machines[other].prefs.name != name { continue; }
-            for section in self.machines[other].met.clone() {
+            for section in self.selected(other).into_iter().filter(|section| self.machines[other].met.contains(section)).collect::<Vec<_>>() {
                 let (mine, theirs) = (self.section(other, section), stored.get(section).map(id));
                 if let Some(mine) = mine.filter(|mine| theirs.is_some_and(|theirs| theirs != *mine)) { self.live.remove(&mine); }
             }
@@ -263,6 +289,7 @@ impl World {
             let fields = |tag: Option<String>| tag.map(|tag| ("ETag".to_owned(), tag)).into_iter().collect();
             if method == "GET" { return Ok(self.stored(machine).map_or((404, vec![], vec![]), |text| (200, fields(self.tag()), text.into_bytes()))); }
             if headers.iter().find(|(name, _)| name == "If-Match").map(|(_, value)| value.clone()) != self.tag() { return Ok((412, vec![], vec![])); }
+            if self.closed { return Ok((405, vec![], vec![])); }
             self.put(NAME, String::from_utf8(body.to_vec()).unwrap());
             if lost { return Err(Issue::Transport); }
             Ok((200, fields(self.tag()), vec![]))
@@ -296,6 +323,7 @@ impl World {
         match direction {
             Direction::Nothing if remote.is_none() => return Ok(()),
             Direction::Nothing => {}
+            Direction::Upload if self.closed => return Err(Issue::Http(405)),
             Direction::Upload => self.put(&prefs.name, old_snapshot(&local, &prefs.parts, name, 1)),
             Direction::Conflict if self.https() => return Err(Issue::HttpConflict(self.tag())),
             Direction::Download | Direction::Conflict => {
@@ -315,10 +343,12 @@ impl World {
     fn finish(&mut self, machine: usize, stop: Break, result: Result<(), Issue>) -> bool {
         match result {
             Err(Issue::HttpConflict(_)) if self.https() => return false,
+            Err(Issue::Http(405)) if self.closed => return true,
             Err(_) if stop != Break::None || self.locked(machine) => {}
             result => {
                 result.unwrap();
-                self.machines[machine].met.clear();
+                let selected = self.selected(machine);
+                self.machines[machine].met.retain(|section| !selected.contains(section));
             }
         }
         let stored = self.stored(machine).map(|text| table(&text)).unwrap_or_default();
@@ -328,10 +358,9 @@ impl World {
             carried.contains(section) && stored.get(section).map(id) == self.section(machine, section)
         }).collect();
         let machine = &mut self.machines[machine];
-        let met_as = (machine.prefs.name.clone(), machine.prefs.parts.clone());
-        if machine.met_as != met_as { machine.met.clear(); }
+        if machine.met_as != machine.prefs.name { machine.met.clear(); }
         machine.met.extend::<BTreeSet<_>>(met);
-        machine.met_as = met_as;
+        machine.met_as.clone_from(&machine.prefs.name);
         true
     }
 
@@ -339,27 +368,124 @@ impl World {
 
     fn sync_until(&mut self, machine: usize, stop: Break) -> bool {
         if !self.machines[machine].old {
-            let result = self.run(machine, Operation::Automatic, stop).map(drop);
-            return self.finish(machine, stop, result);
+            let calm = self.calm(machine).then(|| (self.own(machine), self.files().len()));
+            let report = self.run(machine, Operation::Automatic, stop);
+            let applied = report.as_ref().is_ok_and(|report| report.applied);
+            let result = report.map(drop);
+            if let Some(before) = calm {
+                assert!(!matches!(result, Err(Issue::HttpConflict(_))), "machine {machine} asks about its own snapshot: {:#?}", self.files());
+                assert_eq!((self.own(machine), self.files().len()), before, "machine {machine} took its own old values: {:#?}", self.files());
+            }
+            if result == Err(Issue::Http(405)) {
+                let own = self.own(machine);
+                let stored = self.stored(machine);
+                let Machine { unsent, seen, .. } = &self.machines[machine];
+                assert!(self.closed && (seen.snapshot.is_none() || stored.is_none_or(|stored| own.iter().any(|(section, own)| unsent.contains_key(section) && *own != agreed(&stored, section).0))),
+                    "machine {machine} reports a section that only waits: {:#?}", self.files());
+            }
+            let (finished, whole) = (result.is_ok(), result.is_ok() && stop == Break::None);
+            let done = self.finish(machine, stop, result);
+            if whole && applied && self.closed && self.postponed(machine) {
+                let next = self.run(machine, Operation::Automatic, Break::None).map(drop);
+                assert_eq!(next, Err(Issue::Http(405)), "machine {machine} forgets an edit that is not sent: {:#?}", self.files());
+                self.reached(machine);
+                return done;
+            }
+            if whole { self.settle(machine, true); } else { self.reached(machine); }
+            if finished && !whole && self.closed { self.refuse(machine); }
+            return done;
         }
         self.lock(machine, false);
+        self.machines[machine].seen = Seen::default();
         let missing = self.stored(machine).is_none();
         let result = self.run_old(machine, None);
         self.forget_unseen(machine, missing);
+        self.reached(machine);
         self.finish(machine, Break::None, result)
+    }
+
+    fn own(&self, machine: usize) -> BTreeMap<&'static str, Option<String>> { self.selected(machine).into_iter().map(|section| (section, self.section(machine, section))).collect() }
+
+    fn reopen(&mut self) {
+        (self.closed, self.refusing) = (false, false);
+        for machine in &self.machines {
+            for path in fs::read_dir(&machine.dir).unwrap().map(|entry| entry.unwrap().path()) {
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                if !name.starts_with("sync-https-") || name.ends_with(".pending.json") { continue; }
+                let mut state: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+                state["saved"] = 1.into();
+                fs::write(&path, state.to_string()).unwrap();
+            }
+        }
+    }
+
+    fn calm(&mut self, machine: usize) -> bool {
+        let Machine { prefs, seen, .. } = &mut self.machines[machine];
+        if seen.name != prefs.name { *seen = Seen::default(); }
+        let stored = self.stored(machine);
+        let seen = &self.machines[machine].seen;
+        stored.is_some_and(|stored| seen.snapshot.as_ref() == Some(&stored) && seen.version == self.tag() && self.selected(machine).into_iter().all(|section| seen.sections.get(section) == Some(&agreed(&stored, section))))
+    }
+
+    fn refuse(&mut self, machine: usize) {
+        let Some(stored) = self.stored(machine) else { return };
+        for (section, own) in self.own(machine) {
+            let Machine { unsent, waiting, seen, .. } = &mut self.machines[machine];
+            if own != agreed(&stored, section).0 && !(seen.sections.contains_key(section) && unsent.contains_key(section)) { waiting.insert(section); }
+        }
+    }
+
+    fn postponed(&self, machine: usize) -> bool {
+        let Some(stored) = self.stored(machine) else { return false };
+        let Machine { unsent, waiting, seen, .. } = &self.machines[machine];
+        self.own(machine).iter().any(|(section, own)| seen.sections.contains_key(section) && unsent.contains_key(section) && !waiting.contains(section) && *own != agreed(&stored, section).0)
+    }
+
+    fn reached(&mut self, machine: usize) {
+        let Some(stored) = self.stored(machine) else { return };
+        for (section, own) in self.own(machine) {
+            if own == agreed(&stored, section).0 { self.machines[machine].unsent.remove(section); }
+        }
+    }
+
+    fn settle(&mut self, machine: usize, automatic: bool) {
+        let own = self.own(machine);
+        let Some(stored) = self.stored(machine) else {
+            let unsent = &self.machines[machine].unsent;
+            assert!(own.iter().all(|(section, own)| own.is_none() || unsent.get(section) != Some(own)), "machine {machine} keeps an edit to itself: {:#?}", self.files());
+            return;
+        };
+        for (section, own) in own {
+            let entry = agreed(&stored, section);
+            let sent = own == entry.0;
+            let Machine { unsent, waiting, seen, .. } = &self.machines[machine];
+            let excused = !automatic || self.refusing && waiting.contains(section) || self.closed && (!seen.sections.contains_key(section) || !unsent.contains_key(section));
+            assert!(sent || self.https() && excused, "machine {machine} says nothing about {section} that is not sent: {:#?}", self.files());
+            let Machine { unsent, waiting, seen, .. } = &mut self.machines[machine];
+            if sent || !automatic { unsent.remove(section); }
+            if sent { waiting.remove(section); } else { waiting.insert(section); }
+            seen.sections.insert(section, entry);
+        }
+        let version = self.tag();
+        let Machine { prefs, seen, .. } = &mut self.machines[machine];
+        seen.name.clone_from(&prefs.name);
+        seen.version = version;
+        seen.snapshot = Some(stored);
     }
 
     fn choose(&mut self, machine: usize, choice: Choice) {
         self.lock(machine, false);
+        if self.closed && choice == Choice::Upload { return; }
         let stored = self.stored(machine).map(|text| table(&text));
         if stored.is_none() && choice == Choice::Download { return; }
+        self.calm(machine);
         if let Some(stored) = stored {
             let carried = carried(&stored);
             for section in self.selected(machine) {
                 let (mine, theirs) = (self.section(machine, section), stored.get(section).map(id));
                 let (loser, winner) = if choice == Choice::Upload { (theirs, mine) } else { (mine, theirs) };
                 let Machine { old, met, met_as, prefs, .. } = &self.machines[machine];
-                let met = met_as == &(prefs.name.clone(), prefs.parts.clone()) && met.contains(section);
+                let met = *met_as == prefs.name && met.contains(section);
                 let decided = if *old { OLD_SECTIONS.iter().any(|(_, key)| *key == section) } else { carried.contains(section) && (winner.is_some() || met) };
                 if let Some(loser) = loser.filter(|_| decided) {
                     if Some(&loser) != winner.as_ref() { self.live.remove(&loser); }
@@ -374,8 +500,10 @@ impl World {
         };
         let missing = self.stored(machine).is_none();
         let result = if self.machines[machine].old { self.run_old(machine, Some(choice)) } else { self.run(machine, operation, Break::None).map(drop) };
-        if self.machines[machine].old { self.forget_unseen(machine, missing); }
+        let old = self.machines[machine].old;
+        if old { self.forget_unseen(machine, missing); }
         assert!(self.finish(machine, Break::None, result));
+        if old { self.reached(machine); } else { self.settle(machine, false); }
     }
 
     fn save_as(&mut self, machine: usize, name: &str) {
@@ -419,8 +547,38 @@ impl World {
     }
 }
 
+fn prove(random: &mut random::Random, world: &mut World, upgraded: &[usize], log: &str) {
+    for &editor in upgraded {
+        let name = world.machines[editor].prefs.name.clone();
+        let peers: Vec<_> = upgraded.iter().copied().filter(|&peer| world.https() || world.machines[peer].prefs.name == name).collect();
+        let gone = !world.strict && random.below(2) == 0;
+        if gone { world.delete(&name); }
+        let gone = world.stored(editor).is_none();
+        let section = *random.pick(&world.selected(editor));
+        world.edit(editor, section, gone || random.below(4) > 0);
+        let expected = world.section(editor, section);
+        let step = format!("{log}\n{editor} edits {section} at rest, snapshot deleted {gone}");
+        if !world.sync(editor, false) {
+            assert!(gone, "a question about a plain edit after{step}");
+            world.choose(editor, Choice::Upload);
+        }
+        for &peer in peers.iter().chain(&peers) {
+            if !world.sync(peer, false) {
+                assert!(gone, "a question about a plain edit after{step}");
+                world.choose(peer, Choice::Download);
+            }
+        }
+        world.check(&step);
+        let stored = world.stored(editor).unwrap_or_else(|| panic!("no snapshot after{step}\n{:#?}", world.files()));
+        assert_eq!(agreed(&stored, section).0, expected, "the edit is not in the snapshot after{step}\n{:#?}", world.files());
+        for &peer in &peers {
+            for (section, own) in world.own(peer) { assert_eq!(own, agreed(&stored, section).0, "machine {peer} has another {section} after{step}\n{:#?}", world.files()); }
+        }
+    }
+}
+
 fn explore(random: &mut random::Random, backend: Backend, steps: usize) {
-    let machines = 2 + random.below(2);
+    let machines = 1 + random.below(3);
     let mut world = World::new(backend, machines);
     world.strict = random.below(4) == 0;
     let mut log = String::new();
@@ -433,7 +591,7 @@ fn explore(random: &mut random::Random, backend: Backend, steps: usize) {
             log += &format!("\n{machine} starts with {parts:?}, old {}", world.machines[machine].old);
         }
     }
-    let choices = if world.strict { 14 } else { 22 };
+    let choices = if world.strict { 14 } else { 27 };
     for _ in 0..steps {
         let machine = random.below(machines);
         let new = !world.machines[machine].old;
@@ -486,6 +644,27 @@ fn explore(random: &mut random::Random, backend: Backend, steps: usize) {
                 if name != world.machines[machine].prefs.name { world.load(machine, name); }
                 format!("load {name}")
             }
+            22 if world.https() => {
+                world.closed = !world.closed;
+                world.refusing = true;
+                format!("the server is read only {}", world.closed)
+            }
+            23..=26 if new && world.machines[machine].prefs.parts.len() > 1 => {
+                let parts = world.machines[machine].prefs.parts.clone();
+                let off = *random.pick(&parts);
+                world.sync(machine, false);
+                world.configure(machine, |prefs| prefs.parts.retain(|part| *part != off));
+                let mut turn = format!("turn {off:?} off");
+                for _ in 0..1 + random.below(3) {
+                    let ((_, section), keep) = (*random.pick(&EDITED), random.below(4) > 0);
+                    let machine = random.below(machines);
+                    world.edit(machine, section, keep);
+                    turn += &format!(", {machine} edits {section} {}", if keep { world.values } else { 0 });
+                    if random.below(3) > 0 { turn += &format!(", done {}", world.sync(machine, false)); }
+                }
+                world.configure(machine, |prefs| prefs.parts = parts);
+                format!("{turn}, on again, done {}", world.sync(machine, false))
+            }
             _ => "rest".into(),
         };
         log += &format!("\n{machine} {step}");
@@ -494,6 +673,7 @@ fn explore(random: &mut random::Random, backend: Backend, steps: usize) {
     let all: Vec<_> = (0..machines).collect();
     let (old, upgraded): (Vec<_>, Vec<_>) = all.iter().copied().partition(|&machine| world.machines[machine].old);
     for &machine in &all { world.lock(machine, false); }
+    world.reopen();
     let rounds = [("last edits of the previous version", &old), ("first round", &all), ("second round", &all), ("round after a snapshot was created anew", &all)];
     for (name, group) in rounds.into_iter().take(if world.deleted { 4 } else { 3 }) {
         world.round(random, group);
@@ -510,6 +690,7 @@ fn explore(random: &mut random::Random, backend: Backend, steps: usize) {
             }
         }
     }
+    prove(random, &mut world, &upgraded, &log);
 }
 
 #[test]
@@ -639,6 +820,7 @@ fn a_snapshot_created_anew_does_not_delete_what_its_author_never_saw() {
             world.delete(NAME);
             world.edit(1, "profiles", true);
             if !world.sync(1, false) { world.choose(1, Choice::Upload); }
+            assert!(world.stored(1).is_some_and(|text| text.contains("value-3-")), "{backend:?}, begun by the previous version {old}");
             let settled = world.sync(0, false);
             assert_eq!(settled, backend == Backend::Folder);
             assert_eq!(world.section(0, "groups").as_deref(), Some("value-2-"), "{backend:?}, begun by the previous version {old}");
@@ -722,4 +904,81 @@ fn loading_another_snapshot_leaves_nothing_that_was_added_after_it() {
         world.load(0, "Work");
         assert_eq!(["profiles", "groups", "snippets"].map(|section| world.section(0, section).is_some()), [true, false, false], "begun by the previous version {old}");
     }
+}
+
+#[test]
+fn an_edit_after_the_snapshot_was_deleted_creates_it_again() {
+    for section in ["profiles", "snippets"] {
+        let mut world = upgraded(Backend::Folder, 2);
+        for own in ["profiles", "snippets"] { world.edit(0, own, true); }
+        for machine in [0, 1] { world.sync(machine, false); }
+        world.delete(NAME);
+        for machine in [0, 1] { world.sync(machine, false); }
+        assert_eq!(world.stored(0), None);
+        world.edit(0, section, true);
+        for machine in [0, 1] { world.sync(machine, false); }
+        assert_eq!([0, 1].map(|machine| world.section(machine, section)), [0, 1].map(|_| Some("value-3-".to_owned())), "{section}");
+        assert!(world.stored(0).unwrap().contains("value-3-"), "{section}");
+    }
+}
+
+#[test]
+fn a_part_turned_off_and_on_again_is_compared_with_what_was_agreed() {
+    for backend in [Backend::Folder, Backend::Https] {
+        for (own, other) in [(true, false), (false, true), (true, true)] {
+            let case = format!("{backend:?}, own edit {own}, other edit {other}");
+            let mut world = upgraded(backend, 2);
+            for section in ["profiles", "groups", "terminal"] { world.edit(0, section, true); }
+            for machine in [0, 1] {
+                if !world.sync(machine, false) { world.choose(machine, Choice::Download); }
+            }
+            world.configure(0, |prefs| prefs.parts = vec![Part::Terminal]);
+            world.edit(0, "terminal", true);
+            assert!(world.sync(0, false) && world.sync(1, false), "{case}");
+            if own { world.edit(0, "profiles", true); }
+            if own { world.edit(0, "groups", false); }
+            let mine = ["profiles", "groups"].map(|section| world.section(0, section));
+            if other { world.edit(1, "profiles", true); }
+            assert!(world.sync(1, false), "{case}");
+            let theirs = ["profiles", "groups"].map(|section| world.section(1, section));
+            world.configure(0, |prefs| prefs.parts = PARTS.to_vec());
+            assert_eq!(world.sync(0, false), !(own && other && backend == Backend::Https), "{case}");
+            world.check(&case);
+            let expected = if own && (!other || backend == Backend::Https) { mine } else { theirs };
+            assert_eq!(["profiles", "groups"].map(|section| world.section(0, section)), expected, "{case}");
+            assert_eq!(world.snapshots().len(), if own && other && backend == Backend::Folder { 2 } else { 1 }, "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_refused_edit_is_reported_after_the_parts_change() {
+    let mut world = upgraded(Backend::Https, 1);
+    world.edit(0, "terminal", true);
+    assert!(world.sync(0, false));
+    world.closed = true;
+    world.edit(0, "quick-select", true);
+    world.configure(0, |prefs| prefs.parts = vec![Part::Terminal]);
+    for _ in 0..2 { assert_eq!(world.run(0, Operation::Automatic, Break::None).err(), Some(Issue::Http(405))); }
+    world.run(0, Operation::Download(NAME.into()), Break::None).unwrap();
+    for _ in 0..2 { assert_eq!(world.run(0, Operation::Automatic, Break::None).err(), None); }
+    assert_eq!(world.section(0, "quick-select").as_deref(), Some("value-2-"));
+    world.reopen();
+    assert!(world.sync(0, false) && world.stored(0).unwrap().contains("value-2-"));
+}
+
+#[test]
+fn a_waiting_section_is_not_asked_about_after_a_part_is_turned_off() {
+    let mut world = upgraded(Backend::Https, 1);
+    world.put(NAME, old_snapshot("", &PARTS, "machine-9", 1));
+    world.edit(0, "profiles", true);
+    world.closed = true;
+    assert!(!world.sync(0, false));
+    world.run(0, Operation::Download(NAME.into()), Break::None).unwrap();
+    for parts in [vec![Part::Profiles], PARTS.to_vec()] {
+        world.configure(0, |prefs| prefs.parts = parts);
+        for _ in 0..2 { assert_eq!(world.run(0, Operation::Automatic, Break::None).err(), None); }
+    }
+    world.reopen();
+    assert!(world.sync(0, false) && world.stored(0).unwrap().contains("value-1-"));
 }

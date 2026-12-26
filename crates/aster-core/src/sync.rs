@@ -2,6 +2,7 @@ use crate::config_schema::{self, CURRENT};
 use crate::i18n::{t, tf};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use toml::{Table, Value};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -282,6 +283,7 @@ const UNLISTED_SECTIONS: [&str; 16] = ["hotkeys", "appearance", "colors", "color
     "groups", "profile-defaults", "terminal", "ssh", "panes", "mouse", "vault"];
 
 pub type Sections = BTreeMap<String, String>;
+pub type Known = BTreeMap<String, (String, u64)>;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Metadata {
@@ -432,6 +434,24 @@ fn shared_values<'a>(table: &Table, keys: impl Iterator<Item = &'a str>) -> Resu
     Ok(values)
 }
 
+fn digest(value: Option<&Value>) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    value.map(Value::to_string).hash(&mut hasher);
+    hasher.finish()
+}
+
+pub fn remember(local_toml: &str, parts: &[Part], sections: &Sections, known: Option<&Known>, accepted: bool) -> Result<Known, String> {
+    let keys = || parts.iter().flat_map(|part| part.keys()).copied();
+    let mine = shared_values(&read_local(local_toml)?, keys())?;
+    let mut next: Known = known.into_iter().flatten().filter(|(key, _)| !keys().any(|own| own == *key)).map(|(key, entry)| (key.clone(), entry.clone())).collect();
+    for key in keys() {
+        let (label, own) = (sections.get(key), mine.get(key));
+        let unsent = known.and_then(|known| known.get(key)).filter(|_| label.is_none() && own.is_some() && !accepted);
+        next.insert(key.into(), unsent.cloned().unwrap_or_else(|| (label.cloned().unwrap_or_default(), digest(own))));
+    }
+    Ok(next)
+}
+
 fn write_snapshot(mut values: Table, header: Header) -> Result<String, String> {
     values.insert("sync".into(), Value::try_from(header).map_err(|_| invalid_document())?);
     toml::to_string_pretty(&values).map_err(|_| invalid_document())
@@ -506,18 +526,23 @@ pub struct Plan {
     pub agreed: Sections,
     pub announced: Sections,
     pub unpublished: bool,
+    pub unmet: bool,
     adopted: Vec<&'static str>,
     differs: bool,
     clash: bool,
+    mine: bool,
+    theirs: bool,
+    fresh: bool,
     unselected: Unselected,
 }
 
 impl Plan {
-    pub fn new(local_toml: &str, remote: Option<Snapshot>, parts: &[Part], base: Option<Base>, origin: &str) -> Result<Self, String> {
+    pub fn new(local_toml: &str, remote: Option<Snapshot>, parts: &[Part], base: Option<Base>, known: Option<&Known>, origin: &str) -> Result<Self, String> {
         let local = read_local(local_toml)?;
         let remote = remote.map(|remote| read_snapshot(remote.text).map(|(header, values)| (header.origins(remote.id), header, values, remote.id))).transpose()?;
         let mut plan = Self {
-            kept: String::new(), taken: String::new(), agreed: Sections::new(), announced: Sections::new(), unpublished: false, adopted: Vec::new(), differs: false, clash: false,
+            kept: String::new(), taken: String::new(), agreed: Sections::new(), announced: Sections::new(), unpublished: false, unmet: false, adopted: Vec::new(),
+            differs: false, clash: false, mine: false, theirs: false, fresh: false,
             unselected: Unselected::new(remote.as_ref().map(|(origins, header, values, _)| (header, values, origins)), parts),
         };
         let keys = || parts.iter().flat_map(|part| part.keys()).copied();
@@ -525,7 +550,9 @@ impl Plan {
         let theirs = remote.as_ref().map(|(_, _, values, _)| shared_values(values, keys())).transpose()?.unwrap_or_default();
         for key in keys() {
             let (own, other) = (mine.get(key), theirs.get(key));
-            let Some((carried, known, vague)) = remote.as_ref().and_then(|(origins, header, _, id)| {
+            let entry = known.and_then(|known| known.get(key));
+            let fresh = own.is_some() && entry.is_some_and(|(_, agreed)| *agreed != digest(own));
+            let Some((carried, continued, vague)) = remote.as_ref().and_then(|(origins, header, _, id)| {
                 let carried = origins.get(key)?;
                 let vague = other.is_none() && header.sections.is_none() && base.is_some_and(|base| base.snapshot != *id);
                 Some((carried, base.is_some_and(|base| base.continues(key, carried, header, id)), vague))
@@ -533,17 +560,31 @@ impl Plan {
                 if own.is_some() {
                     plan.announced.insert(key.into(), origin.into());
                     plan.unpublished |= remote.is_some() || base.is_none_or(|base| !base.covers(key));
+                    plan.fresh |= fresh;
                 }
                 continue;
             };
             plan.announced.insert(key.into(), carried.clone());
-            if own != other && !known && other.is_none() {
+            let recalled = entry.filter(|(label, _)| !continued && !label.is_empty() && label == carried);
+            let met = continued || recalled.is_some();
+            let waits = other.is_none() && entry.is_some_and(|(label, _)| label.is_empty());
+            plan.unmet |= own != other && !met && !waits;
+            if own != other && !met && other.is_none() {
                 plan.unpublished = true;
+                plan.fresh |= fresh;
                 continue;
             }
             plan.agreed.insert(key.into(), carried.clone());
-            if own != other {
-                if known && !(vague && own.is_some()) { plan.differs = true; } else if own.is_some() { plan.clash = true; } else { plan.adopted.push(key); }
+            if own == other { continue; }
+            if let Some((_, agreed)) = recalled {
+                plan.mine |= digest(own) != *agreed;
+                plan.theirs |= digest(other) != *agreed;
+            } else if continued && !(vague && own.is_some()) {
+                plan.differs = true;
+            } else if own.is_some() {
+                plan.clash = true;
+            } else {
+                plan.adopted.push(key);
             }
         }
         let take = |keys: &mut dyn Iterator<Item = &str>| {
@@ -556,11 +597,13 @@ impl Plan {
         Ok(plan)
     }
 
-    pub fn settled(&self) -> bool { !self.clash && !self.differs && !self.unpublished && self.adopted.is_empty() }
+    pub fn settled(&self) -> bool { !self.clash && !self.differs && !self.mine && !self.theirs && !self.unpublished && self.adopted.is_empty() }
+
+    pub fn waiting(&self) -> bool { self.unpublished && !self.differs && !self.mine && !self.fresh }
 
     pub fn direction(&self, local_changed: bool, remote_changed: bool) -> Direction {
         if self.clash { return Direction::Conflict; }
-        match decide(local_changed && (self.differs || self.unpublished), remote_changed && self.differs) {
+        match decide(local_changed && (self.differs || self.unpublished) || self.mine, remote_changed && self.differs || self.theirs) {
             Direction::Nothing if self.unpublished => Direction::Upload,
             direction => direction,
         }

@@ -134,7 +134,7 @@ fn inactive_address_change_keeps_content_baseline() {
         let mut prefs = Preferences { backend, folder: "store".into(), repository: "repo".into(), ..Default::default() };
         let original = prefs.clone();
         let target = baseline_target(&prefs, "Shared");
-        let encode = |target| serde_json::to_string(&Baseline { target, local: 1, remote: Some(2), saved: None, sections: Some(Default::default()) }).unwrap();
+        let encode = |target| serde_json::to_string(&Baseline { target, local: 1, remote: Some(2), saved: None, sections: Some(Default::default()), place: None, known: Default::default() }).unwrap();
         let legacy = encode(fingerprint((backend, "store", "repo", "Shared", &prefs.parts)));
         assert!(matching_baseline(&legacy, &prefs, "Shared", target).is_some());
         if backend == Backend::Folder { prefs.repository.clear(); } else { prefs.folder.clear(); }
@@ -165,7 +165,7 @@ fn unknown_baseline_never_overwrites_older_remote_snapshot() {
         let remote = sync::extract_at("[appearance]\nopacity = 0.8\n", &[Part::Appearance], "Laptop", 10).unwrap();
         store.write("Shared", &remote, true, "Laptop").unwrap();
         let target = baseline_target(&config.sync, "Shared") ^ 1;
-        let state = serde_json::to_string(&Baseline { target, local: 1, remote: None, saved: None, sections: Some(Default::default()) }).unwrap();
+        let state = serde_json::to_string(&Baseline { target, local: 1, remote: None, saved: None, sections: Some(Default::default()), place: None, known: Default::default() }).unwrap();
         fs::write(dir.0.join("sync-state.json"), if invalid { "{" } else { &state }).unwrap();
         let report = perform(&path, &access, "Desk", &config.sync, Operation::Automatic).unwrap();
         assert!(report.applied && report.conflict.is_some());
@@ -994,10 +994,10 @@ fn the_first_pass_with_a_section_list_loses_nothing_on_either_machine() {
         fs::write(&path, &text).unwrap();
         let old = sync::extract_at(&text, &parts, "", 0).unwrap();
         store.write("Shared", &old, true, "Laptop").unwrap();
-        let base = Baseline { target: baseline_target(&config.sync, "Shared"), local: fingerprint(&old), remote: Some(fingerprint(&old)), saved: Some(3), sections: None };
+        let base = Baseline { target: baseline_target(&config.sync, "Shared"), local: fingerprint(&old), remote: Some(fingerprint(&old)), saved: Some(3), sections: None, place: None, known: Default::default() };
         write_baseline(&dir.0.join("sync-state.json"), &base).unwrap();
         let id = fingerprint(&old).to_string();
-        let laptop = |text: &str| sync::Plan::new(text, Some(sync::Snapshot { text: &old, id: &id }), &parts, Some(sync::Base { sections: None, snapshot: &id }), "laptop").unwrap().snapshot("Laptop", 10).unwrap();
+        let laptop = |text: &str| sync::Plan::new(text, Some(sync::Snapshot { text: &old, id: &id }), &parts, Some(sync::Base { sections: None, snapshot: &id }), None, "laptop").unwrap().snapshot("Laptop", 10).unwrap();
         if let Some(remote) = remote { store.write("Shared", &laptop(remote), false, "Laptop").unwrap(); }
         let run = || perform(&path, &Mutex::new(crate::config_file::ConfigAccess::default()), "Desk", &config.sync, Operation::Automatic).unwrap();
         let report = run();

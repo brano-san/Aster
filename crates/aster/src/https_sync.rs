@@ -14,15 +14,23 @@ struct Baseline {
     saved: Option<u64>,
     #[serde(default)]
     sections: Option<sync::Sections>,
+    #[serde(default)]
+    place: String,
+    #[serde(default)]
+    known: sync::Known,
+    #[serde(default)]
+    refused: bool,
 }
 
 fn target(prefs: &Preferences) -> String {
     digest(&serde_json::json!([prefs.backend, prefs.url, prefs.name, prefs.parts]).to_string())
 }
 
-fn automatic(remote: &Document, baseline: Option<&Baseline>, local_changed: bool, plan: &sync::Plan) -> sync::Direction {
+fn place(prefs: &Preferences) -> String { target(&Preferences { parts: Vec::new(), ..prefs.clone() }) }
+
+fn automatic(remote: &Document, baseline: Option<&Baseline>, known: bool, local_changed: bool, plan: &sync::Plan) -> sync::Direction {
     if plan.settled() { return sync::Direction::Nothing; }
-    let Some(base) = baseline else { return sync::Direction::Conflict };
+    let Some(base) = baseline else { return if known && !plan.unmet { plan.direction(false, false) } else { sync::Direction::Conflict } };
     plan.direction(local_changed, remote.tag.is_none() || remote.tag != base.tag)
 }
 
@@ -33,6 +41,10 @@ struct Sent {
     target: String,
     #[serde(default)]
     sections: Option<sync::Sections>,
+    #[serde(default)]
+    place: String,
+    #[serde(default)]
+    known: sync::Known,
 }
 
 fn load<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<Option<T>>, Issue> {
@@ -145,9 +157,10 @@ fn pass(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machine: 
     let mark = |text: &str, sections: Option<&sync::Sections>| sync::extract_agreed(text, &prefs.parts, sections).map(|text| digest(&text)).map_err(Issue::Snapshot);
     let sent_path = path.with_file_name(format!("sync-https-{}.pending.json", digest(url)));
     let state = load::<Baseline>(&state_path)?;
-    let sent = load::<Sent>(&sent_path)?.flatten().filter(|sent| sent.target == target(prefs));
+    let place = place(prefs);
+    let sent = load::<Sent>(&sent_path)?.flatten().filter(|sent| sent.target == target(prefs) || sent.place == place);
     let delivered = remote.as_ref().and_then(|doc| sent.filter(|sent| sent.text == digest(&doc.text))
-        .map(|sent| Baseline { tag: doc.tag.clone(), local: sent.local, target: sent.target, saved: Some(now), sections: sent.sections }));
+        .map(|sent| Baseline { tag: doc.tag.clone(), local: sent.local, target: sent.target, saved: Some(now), sections: sent.sections, place: sent.place, known: sent.known, refused: false }));
     let damaged = matches!(state, Some(None)) && delivered.is_none();
     if let Some(base) = &delivered {
         check()?;
@@ -156,10 +169,13 @@ fn pass(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machine: 
     let received = delivered.is_some();
     let stored = delivered.or(state.flatten());
     let base = stored.as_ref().filter(|base| base.target == target(prefs));
+    let known = stored.as_ref().filter(|base| base.place == place).map(|base| &base.known);
+    let accepted = matches!(operation, Operation::Download(_));
+    let remember = |text: &str, sections: &sync::Sections| sync::remember(text, &prefs.parts, sections, known, accepted).map_err(Issue::Snapshot);
     let origin = crate::sync::new_origin();
     let ids = [remote.as_ref().and_then(|doc| doc.tag.as_deref()), base.and_then(|base| base.tag.as_deref())].map(Option::unwrap_or_default);
     let agreed = base.map(|base| sync::Base { sections: base.sections.as_ref(), snapshot: ids[1] });
-    let plan = |remote: Option<&Document>| sync::Plan::new(&local, remote.map(|doc| sync::Snapshot { text: &doc.text, id: ids[0] }), &prefs.parts, agreed, &origin).map_err(Issue::Snapshot);
+    let plan = |remote: Option<&Document>| sync::Plan::new(&local, remote.map(|doc| sync::Snapshot { text: &doc.text, id: ids[0] }), &prefs.parts, agreed, known, &origin).map_err(Issue::Snapshot);
     let upload = matches!(operation, Operation::Upload { .. } | Operation::KeepLocal(_));
     let plan = plan(remote.as_ref()).or_else(|error| if upload { plan(None) } else { Err(error) })?;
     let local_changed = base.map(|base| Ok::<_, Issue>(mark(&local, base.sections.as_ref())? != base.local)).transpose()?.unwrap_or(true);
@@ -168,9 +184,12 @@ fn pass(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machine: 
         Operation::Download(_) => sync::Direction::Download,
         Operation::Upload { .. } if damaged && remote.is_some() && !plan.settled() => sync::Direction::Conflict,
         Operation::Upload { .. } | Operation::KeepLocal(_) => sync::Direction::Upload,
-        Operation::Automatic => remote.as_ref().map_or(sync::Direction::Upload, |doc| automatic(doc, base, local_changed, &plan)),
+        Operation::Automatic => remote.as_ref().map_or(sync::Direction::Upload, |doc| automatic(doc, base, known.is_some(), local_changed, &plan)),
         _ => return Err(Issue::Changed),
     };
+    let waiting = operation == Operation::Automatic && remote.is_some() && direction == sync::Direction::Upload && plan.waiting();
+    let mut refused = waiting && tag.is_some() && base.is_some_and(|base| base.refused && base.tag == tag && base.saved.is_some_and(|saved| now.abs_diff(saved) < 3600));
+    let direction = if refused || waiting && tag.is_none() { sync::Direction::Nothing } else { direction };
     let mut unpublished = false;
     let (merged, sections) = match direction {
         sync::Direction::Conflict => return Err(Issue::HttpConflict(tag)),
@@ -189,17 +208,23 @@ fn pass(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machine: 
             check()?;
             let snapshot = plan.snapshot(machine, now).map_err(Issue::Snapshot)?;
             let sections = plan.sent();
-            save(&sent_path, &Sent { text: digest(&snapshot), local: mark(&local, Some(&sections))?, target: target(prefs), sections: Some(sections) })?;
-            tag = write(&request, &snapshot, expected)?;
-            (plan.kept, plan.announced)
+            let known = remember(&local, &sections)?;
+            save(&sent_path, &Sent { text: digest(&snapshot), local: mark(&local, Some(&sections))?, target: target(prefs), sections: Some(sections), place: place.clone(), known })?;
+            let written = write(&request, &snapshot, expected);
+            refused = waiting && matches!(written, Err(Issue::Http(403 | 405)));
+            if refused { (plan.kept, plan.agreed) } else {
+                tag = written?;
+                (plan.kept, plan.announced)
+            }
         }
-        sync::Direction::Nothing if !received && !local_changed && base.is_some_and(|base| base.tag == tag && base.sections.as_ref() == Some(&plan.agreed)) =>
+        sync::Direction::Nothing if !received && !local_changed && base.is_some_and(|base| base.tag == tag && base.place == place && base.sections.as_ref() == Some(&plan.agreed)) =>
             return Ok((Report { synced: base.and_then(|base| base.saved), ..Default::default() }, false)),
         sync::Direction::Nothing => (plan.kept, plan.agreed),
     };
     check()?;
     crate::config_file::with_access(access, |guard| guard.save_sync(path, &local, &merged))?;
-    let state = Baseline { tag, local: mark(&merged, Some(&sections))?, target: target(prefs), saved: Some(now), sections: Some(sections) };
+    let known = remember(&merged, &sections)?;
+    let state = Baseline { tag, local: mark(&merged, Some(&sections))?, target: target(prefs), saved: Some(now), sections: Some(sections), place, known, refused };
     check()?;
     save(&state_path, &state)?;
     match std::fs::remove_file(&sent_path) {
