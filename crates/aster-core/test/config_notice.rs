@@ -144,3 +144,15 @@ fn a_missing_file_does_not_claim_that_settings_are_lost() {
     a.set_config_status(ConfigStatus::Valid);
     assert!(a.shown_config_notice().is_none());
 }
+
+#[test]
+fn a_two_step_shortcut_finishes_while_the_notice_has_the_focus() {
+    let (mut a, mut gfx) = app();
+    a.set_config(Config::parse("[hotkeys]\nsettings = ['Ctrl+F12 A']\n").unwrap());
+    a.set_config_status(ConfigStatus::Unsaved("denied".into()));
+    a.frame(&mut gfx, true);
+    a.run(Action::ConfigNotice);
+    crate::support::press(&mut a, Key::F(12), Mods { ctrl: true, ..Mods::NONE });
+    crate::support::press(&mut a, Key::Char('A'), Mods::NONE);
+    assert!(a.settings_open() && !a.keymap.is_pending());
+}

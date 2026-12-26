@@ -131,7 +131,7 @@ impl App {
             (Notice::Config, notice.opened_at, notice.title().to_owned(), notice.text(), notice.focus, geo.frame, buttons)
         });
         let update = self.update_notice.as_ref().zip(self.update_geometry()).map(|(notice, geo)| {
-            let notes = notice.notes_shown().then(|| crate::update::note_lines(&notice.release.notes)).unwrap_or_default();
+            let notes = if notice.notes_shown() { crate::update::note_lines(&notice.release.notes) } else { Vec::new() };
             let description = [notice.status()].into_iter().chain(notes).collect::<Vec<_>>().join("\n");
             let buttons = geo.buttons.iter().map(|(button, rect)| (button.label(notice.notes_open), *rect)).collect();
             (Notice::Update, notice.opened_at, notice.title(), description, notice.focus, geo.frame, buttons)
