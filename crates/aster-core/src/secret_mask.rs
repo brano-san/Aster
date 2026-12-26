@@ -164,10 +164,12 @@ impl PemState {
         })
     }
 
-    pub(crate) fn at_cursor(vt: &aster_vt::Terminal) -> Self {
-        let cursor = vt.buffer_lines().0 + vt.prompt_line().1 as i32;
-        let next = vt.read_logical_text(vt.logical_start(cursor), &mut String::new());
-        Self::near(vt, next)
+    pub(crate) fn at_cursor(vt: &aster_vt::Terminal) -> (Self, String) {
+        let (first, begun) = vt.line_to_cursor((OPENING_BYTES / vt.size().cols) as i32);
+        let mut pem = Self::near(vt, first);
+        if !vt.mode().contains(aster_vt::TermMode::ALT_SCREEN) { return (pem, begun); }
+        pem.observe(&begun);
+        (pem, String::new())
     }
 
     fn opening(lines: impl IntoIterator<Item = impl AsRef<str>>) -> Self {

@@ -890,9 +890,9 @@ fn a_state_under_the_lock_reads_a_bounded_part_of_long_lines() {
     assert!(!text.contains("word") && text.contains("[redacted]"));
     let lines = in_terminal(Size::new(100, 6), &("word ".repeat(1000) + "\r\n").repeat(300));
     CELLS.set(0);
-    let mut pem = PemState::at_cursor(&lines.lock());
+    let (mut pem, begun) = PemState::at_cursor(&lines.lock());
     assert!(CELLS.get() <= 3 * SCAN_CELLS, "{}", CELLS.get());
-    assert_eq!(pem.observe("README"), None);
+    assert_eq!((pem.observe("README"), begun.as_str()), (None, ""));
     CELLS.set(0);
     let text = patterns.terminal_dump(&lines);
     assert!(CELLS.get() <= 6 * SCAN_CELLS && text.contains("word"), "{}", CELLS.get());

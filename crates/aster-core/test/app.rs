@@ -1370,15 +1370,19 @@ fn debug_state_and_a_log_begun_inside_a_key_hide_it() {
         for action in [Action::StartLogging, Action::DebugCopyState, Action::DebugSaveState] { a.run(action); }
         let mut state = None;
         for effect in a.take_effects() { match effect {
-            Effect::SessionLog(_, Some(job)) => state = Some(job.pem),
+            Effect::SessionLog(_, Some(job)) => state = Some((job.pem, job.begun)),
             Effect::SetClipboard(text) | Effect::SaveState { text, .. } => assert!(!text.contains("MIIEvQ"), "{text}"),
             _ => {}
         } }
-        let mut state = state.unwrap();
-        state.observe("README").is_some()
+        let (mut state, begun) = state.unwrap();
+        state.observe(&(begun + "KEY-----")).is_some() || state.observe("README").is_some()
     };
     let body: String = (0..300).map(|i| format!("{i:03}MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw\r\n")).collect();
     assert!(!logged("$ "));
+    assert!(logged("cat key\r\n-----BEGIN PRIVATE "));
+    assert!(!logged("KEY-----\r\n-----END PRIVATE KEY-----\r\n$ "));
+    assert!(logged("cat key\r\n\x1b[?2026h-----BEGIN PRIVATE KEY-----\r\n"));
+    assert!(!logged("\x1b[?2026l-----END PRIVATE KEY-----\r\n$ "));
     assert!(logged(&format!("cat key\r\n-----BEGIN PRIVATE KEY-----\r\n{body}")));
     assert!(!logged("-----END PRIVATE KEY-----\r\n$ "));
     assert!(logged(&format!("\x1bc\x1b[3J{}", &body[..41 * 10])));

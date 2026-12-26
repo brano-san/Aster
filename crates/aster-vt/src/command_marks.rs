@@ -726,6 +726,13 @@ impl Terminal {
             |(&at, &inside)| ((at - self.marks.base) as i32, Some(inside)))
     }
 
+    pub fn line_to_cursor(&self, limit: i32) -> (i32, String) {
+        let cursor = &self.term.grid().cursor;
+        let first = self.buffer_chunk_start(cursor.point.line.0, 1, limit);
+        let end = Point::new(cursor.point.line, cursor.point.column + usize::from(cursor.input_needs_wrap));
+        (first, range_text(&self.term, Point::new(Line(first), Column(0)), end, usize::MAX))
+    }
+
     pub fn record_pem_checkpoint(&mut self, row: i32, inside: bool) {
         if row <= 0 && !self.mode().contains(TermMode::ALT_SCREEN) {
             self.marks.pem.insert(self.marks.base + i64::from(row), inside);

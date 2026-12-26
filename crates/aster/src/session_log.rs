@@ -158,7 +158,7 @@ fn run(job: Job, base: Option<&Path>, pid: u32, rx: Receiver<Message>, failed: &
     std::fs::create_dir_all(&dir)?;
     let out = BufWriter::new(create(&dir, &name)?);
     let mut stream = Stream::new(job.settings.mode, job.patterns);
-    stream.pem = job.pem;
+    stream.begin(job.pem, job.begun);
     opened();
     write_messages(stream, out, Instant::now, |next| match next {
         Some(at) => rx.recv_deadline(at),
@@ -312,6 +312,12 @@ impl Stream {
             csi: Vec::new(), alternate: false, carriage_return: false }
     }
 
+    fn begin(&mut self, pem: PemState, begun: String) {
+        self.pem = pem;
+        self.written = begun.len();
+        self.line = begun.into_bytes();
+    }
+
     fn set_mask(&mut self, mask: Option<Arc<Patterns>>) {
         if mask.is_some() || self.line.is_empty() { self.line_mask.clone_from(&mask); }
         self.mask = mask;
@@ -409,6 +415,8 @@ impl Stream {
         let bytes = if plain { line.as_bytes() } else { &self.line };
         let mut last = self.line[..self.written].iter().zip(bytes).take_while(|(before, now)| before == now).count();
         while plain && !line.is_char_boundary(last) { last -= 1; }
+        let mut added = PemState::default();
+        if last != 0 { added.follow(&bytes[last..]); }
         if let Some(mask) = &self.line_mask {
             let offset = |index: usize| if offsets.is_empty() { index } else { offsets[index] };
             let mut result = Ok(());
@@ -420,6 +428,7 @@ impl Stream {
             });
             result?;
         } else { self.pem.follow(bytes); }
+        if added != PemState::default() { self.pem = added; }
         out.write_all(&bytes[last..])?;
         drop(line);
         self.line.clear();

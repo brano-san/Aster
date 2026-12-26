@@ -96,7 +96,7 @@ fn log_file_names_use_the_local_day_across_midnight() {
 
 fn raw_job() -> Job {
     Job { settings: Settings { mode: Mode::RawBytes, folder: "logs".into(), file_name: "test.log".into() },
-        profile: String::new(), host: String::new(), patterns: None, pem: PemState::default() }
+        profile: String::new(), host: String::new(), patterns: None, pem: PemState::default(), begun: String::new() }
 }
 
 #[test]
@@ -380,5 +380,30 @@ fn switching_the_mask_keeps_the_state_of_a_key() {
         let token = logged(PemState::default(), &[(false, "a token=exam".into()), (true, "ple\nnext\n".into())]);
         assert!(!token.contains("ple") && token.ends_with("[redacted]\nnext\n"), "{mode:?} {size} {token}");
         assert_eq!(logged(PemState::default(), &[(false, format!("{}\nshort", "x".repeat(LIMIT + 5))), (true, " line\n".into())]).lines().last(), Some("short line"), "{mode:?} {size}");
+    } }
+}
+
+#[test]
+fn a_log_masks_the_rest_of_the_line_it_begins_in() {
+    let mask = Some(Arc::new(Patterns::compile(&[]).0));
+    for mode in [Mode::PlainText, Mode::RawBytes] { for size in [1, 4096] {
+        let logged = |begun: &str, text: &str| {
+            let mut stream = Stream::new(mode, mask.clone());
+            stream.begin(PemState::default(), begun.into());
+            let mut out = Vec::new();
+            for part in text.as_bytes().chunks(size) { stream.feed(part, &mut out).unwrap(); }
+            stream.finish(&mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        assert_eq!(logged("-----BEGIN PRIV", "ATE KEY-----\nMIIEvQ\n-----END PRIVATE KEY-----\nREADME\n"), "[redacted]\n[redacted]\n[redacted]\nREADME\n");
+        assert_eq!(logged("token=abc", "defghi next\ntwo"), "[redacted] next\ntwo");
+        assert_eq!(logged("界 $ ", "ls\nREADME"), "ls\nREADME");
+        assert_eq!(logged("$ token=abc", "\ntwo"), "\ntwo");
+        assert_eq!(logged("$ ", ""), "");
+        assert_eq!(logged("$ ", "\x1b[2;1H-----BEGIN PRIVATE KEY-----\nMIIEvQ\n").lines().last(), Some("[redacted]"));
+        if mode == Mode::PlainText {
+            assert_eq!(logged("50%", "\rdone\n"), "done\n");
+            assert_eq!(logged("$ é", "\x08\x08x\n"), "xé\n");
+        }
     } }
 }

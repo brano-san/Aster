@@ -54,6 +54,7 @@ pub struct Job {
     pub host: String,
     pub patterns: Option<Arc<Patterns>>,
     pub pem: PemState,
+    pub begun: String,
 }
 
 impl App {
@@ -67,7 +68,7 @@ impl App {
         }
         let host = p.profile.ssh.as_deref().and_then(crate::ssh::parse_target).map(|target| target.host)
             .or_else(|| p.profile.socket.clone()).unwrap_or_default();
-        Some(Job { settings, profile: p.profile.name.clone(), host, patterns: self.secret_patterns.clone(), pem: PemState::default() })
+        Some(Job { settings, profile: p.profile.name.clone(), host, patterns: self.secret_patterns.clone(), pem: PemState::default(), begun: String::new() })
     }
 
     pub fn take_initial_log_job(&mut self, pane: PaneId) -> Option<Job> {
@@ -81,7 +82,11 @@ impl App {
         let Some(pane) = self.focused_pane() else { return };
         let job = if start {
             let Some(mut job) = self.session_log_job(pane, true) else { return };
-            if let Some(p) = self.panes.get(&pane) { job.pem = PemState::at_cursor(&p.terminal.lock()); }
+            if let Some(p) = self.panes.get(&pane) {
+                let mut terminal = p.terminal.lock();
+                self.dirty |= terminal.finish_sync();
+                (job.pem, job.begun) = PemState::at_cursor(&terminal);
+            }
             Some(job)
         } else { None };
         if let Some(p) = self.panes.get_mut(&pane) { p.log_override = Some(start); }
