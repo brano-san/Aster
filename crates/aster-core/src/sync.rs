@@ -482,8 +482,8 @@ fn apply_edits(base: &Table, edited: &Table, disk: &mut Table) {
     for (key, value) in edited {
         let old = base.get(key);
         if old == Some(value) { continue; }
-        if let (Some(Value::Table(base)), Value::Table(edited), Some(Value::Table(disk))) = (old, value, disk.get_mut(key)) {
-            apply_edits(base, edited, disk);
+        if let (None | Some(Value::Table(_)), Value::Table(edited), Some(Value::Table(disk))) = (old, value, disk.get_mut(key)) {
+            apply_edits(old.and_then(Value::as_table).unwrap_or(&Table::new()), edited, disk);
         } else if let Some(merged) = disk.get(key).and_then(|disk| merge_edited_items(key, old?, value, disk)) {
             disk.insert(key.clone(), merged);
         } else {

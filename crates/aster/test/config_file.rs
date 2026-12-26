@@ -686,3 +686,13 @@ fn comments_survive_a_save_from_the_window_a_sync_and_encryption() {
     access.save_settings(&path, &mut next, "", Some(&base)).unwrap();
     assert!(access.load_document(&path).unwrap().0.contains("font-size = 21.0 # points"));
 }
+
+#[test]
+fn a_repaired_file_and_a_refused_change_both_keep_their_snippets() {
+    let base = Config::default();
+    let mut edited = base.clone();
+    edited.snippets.insert("mine".into(), aster_core::config::Snippet { text: "a".into(), tags: Vec::new() });
+    let raw = Config::parse("[snippets.disk]\ntext = 'b'\n").unwrap();
+    let kept = keep_refused_edits(&base, &edited, &raw).unwrap();
+    assert_eq!(kept.snippets.keys().collect::<Vec<_>>(), ["disk", "mine"]);
+}

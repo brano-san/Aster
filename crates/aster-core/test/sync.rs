@@ -267,3 +267,14 @@ fn every_config_section_is_synced_or_known_to_stay_on_the_machine() {
     placed.sort();
     assert_eq!(sections, placed);
 }
+
+#[test]
+fn a_table_missing_from_the_base_is_merged_entry_by_entry() {
+    let parse = |text: &str| crate::config::Config::parse(text).unwrap();
+    let base = parse("");
+    let edited = parse("[snippets.mine]\ntext = 'a'\n[snippets.both]\ntext = 'edited'\n");
+    let disk = parse("[snippets.disk]\ntext = 'b'\n[snippets.both]\ntext = 'disk'\n");
+    let merged = rebase_settings(&base, &edited, &disk).unwrap();
+    let texts: Vec<_> = merged.snippets.iter().map(|(name, snippet)| (name.as_str(), snippet.text.as_str())).collect();
+    assert_eq!(texts, [("both", "edited"), ("disk", "b"), ("mine", "a")]);
+}
