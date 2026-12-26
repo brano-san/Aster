@@ -785,6 +785,7 @@ impl App {
         if !self.finish_inline_edit() { return; }
         let tab = self.active_scheme_tab();
         self.config_editor.focus = None;
+        self.config_editor.selected = None;
         self.config_editor.cancel_paste();
         let Some(page) = self.settings.as_mut() else { return };
         self.list_motion.settings = Default::default();

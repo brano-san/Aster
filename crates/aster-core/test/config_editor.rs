@@ -223,3 +223,14 @@ fn the_buttons_are_reached_and_pressed_from_the_keyboard() {
     press(&mut app, Key::Enter, Mods::NONE);
     assert!(app.take_effects().iter().any(|e| matches!(e, Effect::RevealConfigFile)));
 }
+
+#[test]
+fn leaving_the_page_forgets_the_selected_button() {
+    let mut a = open();
+    a.config_editor.focus = None;
+    a.config_editor.selected = Some(Button::Reveal);
+    let page = a.settings.as_ref().unwrap().page;
+    a.show_settings_page(page - 1);
+    a.show_settings_page(page);
+    assert_eq!(a.config_editor.selected, None);
+}
