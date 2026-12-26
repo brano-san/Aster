@@ -911,3 +911,27 @@ fn a_key_drawn_in_a_column_narrower_than_its_last_line_is_hidden() {
     } }
     assert!(shown.is_empty(), "{shown:?}");
 }
+
+#[test]
+fn raw_output_cut_inside_a_control_sequence_hides_a_key() {
+    let patterns = Patterns::compile(&[]).0;
+    for style in ["\x1b[1m", "\x1b[38;5;1m"] {
+        let body: String = (0..10).map(|i| format!("{style}{}\x1b[0m\r\n", key_line(i, 64))).collect();
+        let text = format!("{body}{style}-----END PRIVATE KEY-----\x1b[0m\r\nREADME\r\n");
+        let mut shown = Vec::new();
+        for cut in 0..90 {
+            let mut bytes = text.as_bytes()[cut..].to_vec();
+            patterns.mask_bytes(&mut bytes);
+            let masked = String::from_utf8(bytes).unwrap();
+            if key_shown(&masked) || !masked.contains("README") { shown.push(cut); }
+            let lines: Vec<&str> = text[cut..text.find("009MII").unwrap()].split('\n').collect();
+            if PemState::after(&lines[..lines.len() - 1]).observe("README").is_none() { shown.push(1000 + cut); }
+        }
+        assert!(shown.is_empty(), "{style:?} {shown:?}");
+    }
+    for text in ["[token=example]\nnext\n", "[1;token=example\n", "1;2 token=example\n"] {
+        let mut bytes = text.as_bytes().to_vec();
+        patterns.mask_bytes(&mut bytes);
+        assert!(!String::from_utf8(bytes).unwrap().contains("example"), "{text}");
+    }
+}

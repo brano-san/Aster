@@ -31,6 +31,10 @@ const LABEL_END: &str = "PRIVATE KEY-----";
 
 static ESCAPES: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| Regex::new(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-_])").unwrap());
 
+static CUT_ESCAPE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| Regex::new(r"^(?:\[[0-?]*|[0-9:;]*[:;][0-9:;]*)[ -/]*[@-~]").unwrap());
+
+fn cut_escape(text: &str) -> usize { CUT_ESCAPE.find(text).map_or(0, |tail| tail.len()) }
+
 fn without_escapes(line: &str) -> std::borrow::Cow<'_, str> {
     if line.as_bytes().contains(&27) { ESCAPES.replace_all(line, "") } else { std::borrow::Cow::Borrowed(line) }
 }
@@ -137,8 +141,11 @@ impl PemState {
     fn known(self) -> Option<bool> { (self.0 != Key::Assumed).then_some(self.0 == Key::Inside) }
 
     pub fn after(lines: &[impl AsRef<str>]) -> Self {
-        let mut pem = Self::opening(lines);
-        for line in lines { pem.observe(&without_escapes(line.as_ref())); }
+        let Some((first, rest)) = lines.split_first() else { return Self::default() };
+        let first = &first.as_ref()[cut_escape(first.as_ref())..];
+        let lines = || std::iter::once(first).chain(rest.iter().map(AsRef::as_ref));
+        let mut pem = Self::opening(lines());
+        for line in lines() { pem.observe(&without_escapes(line)); }
         pem
     }
 
@@ -335,8 +342,14 @@ impl Patterns {
     }
 
     pub fn mask_bytes(&self, bytes: &mut [u8]) {
-        let mut pem = PemState::opening(String::from_utf8_lossy(bytes).split('\n'));
-        self.mask_stream(bytes, &mut pem);
+        let text = String::from_utf8_lossy(bytes);
+        let cut = cut_escape(&text);
+        let mut pem = PemState::opening(text[cut..].split('\n'));
+        let line = if cut == 0 { 0 } else { bytes.iter().position(|b| *b == b'\n').unwrap_or(bytes.len()) };
+        let mut first = bytes[..line].to_vec();
+        self.mask_stream(&mut first, &mut PemState::default());
+        self.mask_stream(&mut bytes[cut..], &mut pem);
+        for (byte, masked) in bytes.iter_mut().zip(first) { if masked == b'*' { *byte = b'*'; } }
     }
 
     fn write_ranges(&self, text: &str, pem: &mut PemState) -> Vec<Range<usize>> {
