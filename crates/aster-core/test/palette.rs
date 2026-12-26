@@ -265,3 +265,15 @@ fn the_palette_hands_a_query_over_to_the_settings_search() {
     assert!(a.overlay.is_none() && page.query == "ctrl-shift-p" && page.searching());
     assert_eq!(page.shortcut(page.shown[0]), Some(Action::CommandSelector));
 }
+
+#[test]
+fn a_long_query_is_shortened_in_its_row_and_searched_whole() {
+    let mut a = app();
+    a.run(Action::CommandSelector);
+    let query = "ю".repeat(5000);
+    a.overlay.as_mut().unwrap().set_query(&query);
+    let overlay = a.overlay.as_ref().unwrap();
+    let pick = &overlay.items[overlay.shown[0].0];
+    assert_eq!(pick.label, format!("Search settings for “{}…”", "ю".repeat(120)));
+    assert_eq!(pick.value, query);
+}

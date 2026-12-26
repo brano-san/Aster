@@ -386,8 +386,11 @@ impl Overlay {
             }
         }
         if self.offers_settings && !self.query.trim().is_empty() {
+            const SHOWN_CHARS: usize = 120;
+            let query = self.query.trim();
+            let shown = query.char_indices().nth(SHOWN_CHARS).map_or_else(|| query.to_owned(), |(end, _)| format!("{}…", &query[..end]));
             self.shown.push((self.items.len(), Vec::new()));
-            self.items.push(Pick { action: PickAction::SearchSettings, label: tf("Search settings for “{query}”", &[("query", self.query.trim())]), value: self.query.trim().to_owned(), ..Pick::default() });
+            self.items.push(Pick { action: PickAction::SearchSettings, label: tf("Search settings for “{query}”", &[("query", &shown)]), value: query.to_owned(), ..Pick::default() });
         }
         self.selected = 0;
         self.scroll = 0;
