@@ -273,7 +273,7 @@ fn wrapped_screen_maps_only_the_window_and_refreshes_when_it_moves() {
         let top = -(vt.display_offset() as i32);
         let full = vt.logical_line_at(top).unwrap();
         let mut capture = Capture { next: top, ..Capture::default() };
-        while !capture.collect(&mut vt, top, true) {}
+        while !capture.collect(&mut vt, top..top + 4, true) {}
         let visible = &capture.visible[0];
         assert_eq!(visible.text, full.text);
         assert!(visible.cells.len() <= 48);
@@ -846,4 +846,54 @@ fn a_terminal_state_hides_a_key_whose_first_line_is_not_in_it() {
         let terminal = in_terminal(Size::new(80, 6), &ordinary);
         assert_eq!(patterns.terminal_dump(&terminal), terminal.lock().debug_dump());
     }
+}
+
+fn key_shown(text: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word.len() > 16)
+}
+
+#[test]
+fn a_terminal_state_hides_a_key_whose_first_line_is_wrapped() {
+    let patterns = Patterns::compile(&[]).0;
+    let body: String = (0..10).map(|i| key_line(i, 64) + "\r\n").collect();
+    let mut shown = Vec::new();
+    for label in ["PRIVATE KEY", "OPENSSH PRIVATE KEY", "ENCRYPTED PRIVATE KEY"] { for cols in 20..=40 {
+        let output = format!("$ cat key\r\n-----BEGIN {label}-----\r\n{body}-----END {label}-----\r\n$ token=example-value-in-a-row\r\nREADME\r\n");
+        for rows in [60, 5] {
+            let text = patterns.terminal_dump(&in_terminal(Size::new(cols, rows), &output));
+            if key_shown(&text) || text.contains("example") || !text.contains("$ cat key") || !text.contains("README") { shown.push((label, cols, rows)); }
+        }
+    } }
+    assert!(shown.is_empty(), "{shown:?}");
+}
+
+#[test]
+fn a_terminal_state_masks_the_history_and_the_scrolled_screen_apart() {
+    let patterns = Patterns::compile(&[]).0;
+    let key = format!("-----BEGIN PRIVATE KEY-----\r\n{}", (0..10).map(|i| key_line(i, 64) + "\r\n").collect::<String>());
+    let names = "README\r\nsrc\r\nMakefile\r\n";
+    let terminal = in_terminal(Size::new(80, 6), &format!("{names}\r\n\r\n\r\n{key}"));
+    terminal.lock().scroll(aster_vt::Scroll::Top);
+    let text = patterns.terminal_dump(&terminal);
+    assert!(text.ends_with("Screen:\nREADME\nsrc\nMakefile"), "{text}");
+    assert!(!key_shown(&text), "{text}");
+    let printed = in_terminal(Size::new(80, 6), &format!("{key}Screen:\r\n{}", &key[29..]));
+    let text = patterns.terminal_dump(&printed);
+    assert!(!key_shown(&text), "{text}");
+}
+
+#[test]
+fn a_state_under_the_lock_reads_a_bounded_part_of_long_lines() {
+    let patterns = Patterns::compile(&[]).0;
+    let long = in_terminal(Size::new(100, 6), &"word ".repeat(300_000));
+    let text = patterns.terminal_dump(&long);
+    assert!(!text.contains("word") && text.contains("[redacted]"));
+    let lines = in_terminal(Size::new(100, 6), &("word ".repeat(1000) + "\r\n").repeat(300));
+    CELLS.set(0);
+    let mut pem = PemState::at_cursor(&lines.lock());
+    assert!(CELLS.get() <= 3 * SCAN_CELLS, "{}", CELLS.get());
+    assert_eq!(pem.observe("README"), None);
+    CELLS.set(0);
+    let text = patterns.terminal_dump(&lines);
+    assert!(CELLS.get() <= 6 * SCAN_CELLS && text.contains("word"), "{}", CELLS.get());
 }

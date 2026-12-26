@@ -1325,30 +1325,29 @@ impl Terminal {
     }
 
     pub fn debug_dump(&self) -> String {
+        let [history, screen] = self.dump_rows().map(|rows| rows.map(|line| self.dump_row(line, &[])).collect::<Vec<_>>());
+        self.dump(&history, &screen)
+    }
+
+    pub fn dump_rows(&self) -> [std::ops::Range<i32>; 2] {
+        let view = -(self.display_offset() as i32);
+        [self.term.topmost_line().0.max(-DUMP_HISTORY)..0, view..view + self.size.rows as i32]
+    }
+
+    pub fn dump(&self, history: &[String], screen: &[String]) -> String {
         use std::fmt::Write;
         let p = self.term.grid().cursor.point;
         let mut dump = format!("Grid: {}x{}\nCursor (row, column; 1-based): {}, {}\nModes: {:?}\nScrollback:\n",
             self.size.cols, self.size.rows, p.line.0 + 1, p.column.0 + 1, self.mode());
-        let row = |line| {
-            let mut s = String::new();
-            for cell in &self.term.grid()[Line(line)][..] {
-                if !cell.flags.contains(Flags::WIDE_CHAR_SPACER) && !protected_output::masked(cell, &mut s) { s.push(cell.c); }
-            }
-            s.truncate(s.trim_end().len());
-            s
-        };
-        for line in self.term.topmost_line().0.max(-DUMP_HISTORY)..0 {
-            writeln!(dump, "{}", row(line)).unwrap();
-        }
+        for row in history { writeln!(dump, "{row}").unwrap(); }
         self.image_dump(&mut dump);
         dump.push_str("Screen:\n");
-        let screen = (0..self.size.rows).map(|i| row(self.viewport_point(i, 0).line.0)).collect::<Vec<_>>().join("\n");
-        dump.push_str(screen.trim_end_matches('\n'));
+        dump.push_str(screen.join("\n").trim_end_matches('\n'));
         self.diagnostic_text(&dump)
     }
 }
 
-pub const DUMP_HISTORY: i32 = 200;
+const DUMP_HISTORY: i32 = 200;
 
 fn config(options: &Options) -> Config {
     Config {

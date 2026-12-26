@@ -69,10 +69,16 @@ impl Terminal {
         row
     }
 
-    pub fn read_logical_text(&self, mut row: i32, text: &mut String) -> i32 {
+    pub fn read_logical_text(&self, row: i32, text: &mut String) -> i32 {
+        self.read_bounded_text(row, usize::MAX, text).unwrap()
+    }
+
+    pub fn read_bounded_text(&self, mut row: i32, mut rows: usize, text: &mut String) -> Option<i32> {
         use alacritty_terminal::term::cell::LineLength;
         text.clear();
         while row <= self.term.bottommost_line().0 {
+            if rows == 0 { return None; }
+            rows -= 1;
             let line = &self.term.grid()[Line(row)];
             for cell in &line[..][..line.line_length().0] {
                 if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) { continue; }
@@ -84,7 +90,20 @@ impl Terminal {
             row += 1;
             if !line[self.term.last_column()].flags.contains(Flags::WRAPLINE) { break; }
         }
-        row
+        Some(row)
+    }
+
+    pub fn dump_row(&self, line: i32, hidden: &[Range<usize>]) -> String {
+        let mut text = String::new();
+        let mut hidden = hidden.iter().peekable();
+        for (column, cell) in self.term.grid()[Line(line)][..].iter().enumerate() {
+            while hidden.next_if(|range| range.end <= column).is_some() {}
+            if let Some(range) = hidden.peek().filter(|range| range.start <= column) {
+                if range.start == column { text.push_str("[redacted]"); }
+            } else if !cell.flags.contains(Flags::WIDE_CHAR_SPACER) && !crate::protected_output::masked(cell, &mut text) { text.push(cell.c); }
+        }
+        text.truncate(text.trim_end().len());
+        text
     }
 
     pub fn logical_line_at(&self, at: i32) -> Option<LogicalLine> {

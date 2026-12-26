@@ -35,8 +35,7 @@ impl App {
                     }
                 }
                 Key::Char('C') if mods.ctrl => {
-                    let text = view.screen.lock().screen_text();
-                    self.push(Effect::SetClipboard(self.redact_screen(text)));
+                    self.push(Effect::SetClipboard(self.screen_text(&view.screen)));
                     self.swallow_control = true;
                 }
                 _ => {}

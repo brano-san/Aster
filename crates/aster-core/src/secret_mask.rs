@@ -22,6 +22,7 @@ enum Key { #[default] Outside, Assumed, Inside }
 pub struct PemState(Key);
 
 pub(crate) const SCAN_LIMIT: usize = 2000;
+const SCAN_CELLS: usize = 1024 * 1024;
 const CHECKPOINT_INTERVAL: usize = 128;
 const OPENING_LINES: usize = 256;
 const OPENING_BYTES: usize = 32 * 1024;
@@ -47,12 +48,24 @@ fn key_boundary(line: &str, marker: &str) -> bool {
         .is_some_and(|kind| kind.bytes().all(|b| b.is_ascii_uppercase() || b == b' '))
 }
 
+fn scan_rows(vt: &aster_vt::Terminal) -> usize { (SCAN_CELLS / vt.size().cols).max(1) }
+
+fn read_line(vt: &aster_vt::Terminal, row: i32, rows: usize, text: &mut String) -> Option<i32> {
+    let next = vt.read_bounded_text(row, rows, text);
+    #[cfg(test)]
+    CELLS.with(|n| n.set(n.get() + next.map_or(rows, |next| (next - row) as usize) * vt.size().cols));
+    next
+}
+
 fn scan_history(vt: &aster_vt::Terminal, target: i32, budget: usize, mut record: impl FnMut(i32, bool)) -> Option<PemState> {
     let (mut row, mut pem) = PemState::before(vt, target);
     let mut text = String::new();
+    let mut rows = if budget == usize::MAX { usize::MAX } else { scan_rows(vt) };
     for step in 1..=budget {
         if row >= target { break; }
-        row = vt.read_logical_text(row, &mut text);
+        let first = row;
+        row = read_line(vt, row, rows, &mut text)?;
+        rows -= (row - first) as usize;
         pem.observe(&text);
         if step % CHECKPOINT_INTERVAL == 0 || step == budget {
             if let Some(inside) = pem.known() { record(row, inside); }
@@ -113,7 +126,10 @@ fn copy_state(vt: &aster_vt::Terminal, row: i32) -> PemState {
 }
 
 #[cfg(test)]
-thread_local! { static VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+thread_local! {
+    static VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CELLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 impl PemState {
     pub(crate) fn unknown() -> Self { Self(Key::Inside) }
@@ -128,11 +144,13 @@ impl PemState {
 
     pub(crate) fn near(vt: &aster_vt::Terminal, row: i32) -> Self {
         preview_state(vt, row).unwrap_or_else(|| {
-            let mut start = vt.logical_start(row - SCAN_LIMIT as i32);
+            let limit = scan_rows(vt);
+            let mut start = vt.buffer_chunk_start(row - SCAN_LIMIT.min(limit) as i32, 1, limit as i32);
             let mut pem = Self::opening_at(vt, start);
             let mut text = String::new();
             while start < row {
-                start = vt.read_logical_text(start, &mut text);
+                let Some(next) = read_line(vt, start, limit, &mut text) else { return Self::unknown() };
+                start = next;
                 pem.observe(&text);
             }
             pem
@@ -382,22 +400,32 @@ impl Patterns {
     }
 
     pub(crate) fn terminal_dump(&self, terminal: &crate::app::Shared) -> String {
-        let vt = terminal.lock();
-        let text = vt.debug_dump();
-        let state = |row| PemState::near(&vt, vt.logical_start(row));
-        let [scrollback, screen] = [vt.buffer_lines().0.max(-aster_vt::DUMP_HISTORY), -(vt.display_offset() as i32)].map(state);
-        drop(vt);
-        let mut result = String::with_capacity(text.len());
-        let mut pem = PemState::default();
-        let mut rest = text.as_str();
-        while !rest.is_empty() {
-            let (line, next) = rest.split_once('\n').unwrap_or((rest, ""));
-            self.append_redacted(line, &mut pem, &mut result);
-            if line.len() < rest.len() { result.push('\n'); }
-            rest = next;
-            if pem == PemState::default() { match line { "Scrollback:" => pem = scrollback, "Screen:" => pem = screen, _ => {} } }
-        }
-        result
+        let mut vt = terminal.lock();
+        let [history, screen] = vt.dump_rows().map(|rows| self.masked_rows(&mut vt, rows));
+        vt.dump(&history, &screen)
+    }
+
+    fn masked_rows(&self, vt: &mut aster_vt::Terminal, rows: Range<i32>) -> Vec<String> {
+        let mut hidden = vec![Vec::<Range<usize>>::new(); rows.len()];
+        let limit = scan_rows(vt) as i32;
+        let first = vt.buffer_chunk_start(rows.start, 1, limit);
+        let mut pem = PemState::near(vt, first);
+        let mut capture = Capture { first: Some(first), next: first, pem, ..Capture::default() };
+        let whole = first == vt.buffer_lines().0 || rows.start - first < limit;
+        if whole && (0..=SCAN_CELLS / SCREEN_CELLS).any(|_| capture.collect(vt, rows.clone(), true)) {
+            for line in capture.visible {
+                for span in self.window_spans(&line.text, pem.observe(&line.text), &line.cells) {
+                    let start = line.cells.partition_point(|cell| cell.bytes.end <= span.start);
+                    let mut previous = None;
+                    for cell in line.cells[start..].iter().take_while(|cell| cell.bytes.start < span.end) {
+                        let row = &mut hidden[(cell.row - rows.start) as usize];
+                        if previous.replace(cell.row) == Some(cell.row) { row.last_mut().unwrap().end = cell.columns.end; }
+                        else { row.push(cell.columns.clone()); }
+                    }
+                }
+            }
+        } else { hidden.fill(std::iter::once(0..vt.size().cols).collect()); }
+        rows.zip(hidden).map(|(row, hidden)| vt.dump_row(row, &hidden)).collect()
     }
 
     fn redact_from(&self, text: &str, mut pem: PemState) -> String {
@@ -757,8 +785,13 @@ impl crate::app::App {
         match &self.secret_patterns { Some(patterns) => patterns.terminal_dump(terminal), None => terminal.lock().debug_dump() }
     }
 
-    pub(crate) fn redact_screen(&self, text: String) -> String {
-        match &self.secret_patterns { Some(patterns) => patterns.redact_buffer(&text), None => text }
+    pub(crate) fn screen_text(&self, terminal: &crate::app::Shared) -> String {
+        let mut vt = terminal.lock();
+        let Some(patterns) = &self.secret_patterns else { return vt.screen_text() };
+        let [_, screen] = vt.dump_rows();
+        let mut text = patterns.masked_rows(&mut vt, screen).join("\n");
+        text.truncate(text.trim_end_matches('\n').len());
+        text
     }
 
     pub(crate) fn redact_output(&self, text: String) -> String {
@@ -825,9 +858,9 @@ impl Capture {
         line.last = page.last;
     }
 
-    fn collect(&mut self, vt: &mut aster_vt::Terminal, top: i32, screen: bool) -> bool {
+    fn collect(&mut self, vt: &mut aster_vt::Terminal, visible: Range<i32>, screen: bool) -> bool {
         let version = vt.buffer_version();
-        let bottom = top + vt.size().rows as i32;
+        let Range { start: top, end: bottom } = visible;
         let mut rows = SCAN_LIMIT.min((SCREEN_CELLS / vt.size().cols).max(1));
         let mut bytes = SCREEN_BYTES;
         #[cfg(test)]
@@ -939,7 +972,7 @@ impl Screen {
             self.generations.clear();
             if screen { self.generations.extend_from_slice(vt.row_generations()); }
         } else if !self.pending { return false; }
-        if !self.capture.collect(vt, top, screen) {
+        if !self.capture.collect(vt, top..top + vt.size().rows as i32, screen) {
             self.hide(vt.size().cols);
             return false;
         }
