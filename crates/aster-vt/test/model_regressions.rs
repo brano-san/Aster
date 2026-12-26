@@ -7,6 +7,32 @@ fn plain(cols: usize, rows: usize, scrollback: usize) -> Terminal {
     t
 }
 
+#[test]
+fn timed_publication_changes_the_buffer_version() {
+    let mut t = plain(20, 6, 100);
+    t.feed(b"old\x1b[?2026h\rnew");
+    let version = t.buffer_version();
+    t.finish_sync();
+    assert!(version != t.buffer_version());
+}
+
+#[test]
+fn timed_publication_during_a_scan_leaves_no_stale_candidates() {
+    use std::sync::atomic::AtomicBool;
+    let mut t = plain(20, 6, 100);
+    t.feed(b"a here\x1b[?2026h\r\nab here");
+    let shared = FairMutex::new(t);
+    let once = std::cell::Cell::new(false);
+    let find = |query: &'static str| { let once = &once; let shared = &shared; move |line: &str, hit: &mut dyn FnMut(std::ops::Range<usize>)| {
+        if !once.replace(true) { shared.lock().finish_sync(); }
+        for (i, _) in line.match_indices(query) { hit(i..i + query.len()); }
+    } };
+    search_index::run_with_lines(&shared, "a", Default::default(), &AtomicBool::new(false), None, Some(&find("a")), |_| {});
+    search_index::run_with_lines(&shared, "ab", Default::default(), &AtomicBool::new(false), None, Some(&find("ab")), |_| {});
+    let second = shared.lock().search_status().unwrap().count;
+    assert_eq!(second, 1);
+}
+
 fn finishes(work: impl FnOnce() + Send + 'static) -> bool {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || { work(); let _ = tx.send(()); });

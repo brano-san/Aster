@@ -319,6 +319,7 @@ pub(crate) struct ImageJob {
     generation: u64,
     saved: bool,
     seq: u64,
+    publications: u64,
 }
 
 #[derive(Default)]
@@ -699,7 +700,7 @@ impl Terminal {
                 if !std::sync::Arc::ptr_eq(&session, &terminal.listener.replaying) { bytes = &[]; return; }
                 let error = match decoded {
                     Some((job,result)) if terminal.graphics.cap > 0 && job.screen.is_none_or(|screen| terminal.image_screen() == screen)
-                        && terminal.graphics.generation == job.generation && terminal.output_seq == job.seq => {
+                        && terminal.graphics.generation == job.generation && terminal.output_seq.wrapping_sub(job.seq) == terminal.publications.wrapping_sub(job.publications) => {
                         terminal.ordered_image(Command::Image((job,result)), saved, terminal.output_seq);
                         terminal.bump();
                         return;
@@ -751,7 +752,7 @@ impl Terminal {
         let reader = if file && !pending_policy && !saved && !self.listener.replaying.load(Ordering::Relaxed) && matches!(self.image_decode,DecodeMode::Defer) { self.image_file_request() } else { None };
         if immediate { data = Vec::new(); }
         let screen = self.sync_deadline().is_none().then(|| self.image_screen());
-        let job = ImageJob { generation:self.graphics.generation,reader,protocol,data,start,saved,seq,point:self.term.grid().cursor.point,screen };
+        let job = ImageJob { generation:self.graphics.generation,reader,protocol,data,start,saved,seq,publications:self.publications,point:self.term.grid().cursor.point,screen };
         if immediate { self.ordered_image(Command::Image((job,Err("EINVAL:no payload"))), saved, seq); }
         else if matches!(self.image_decode,DecodeMode::Defer) { self.image_decode = DecodeMode::Pending(Box::new(job)); }
         else { self.ordered_image(Command::Image(job.decode(&AtomicBool::new(false))), saved, seq); }

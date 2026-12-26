@@ -176,7 +176,10 @@ impl Terminal {
         if let Some(search) = &mut self.search { search.dirty = true; }
         let replay = self.graphics_stream.replaying;
         let previous = self.listener.replaying.swap(replay, Ordering::Relaxed);
-        self.publish_batch(replay, self.output_seq);
+        let output_seq = self.output_seq.wrapping_add(1);
+        self.publish_batch(replay, output_seq);
+        self.output_seq = output_seq;
+        self.publications = self.publications.wrapping_add(1);
         self.listener.replaying.store(previous, Ordering::Relaxed);
         self.finish_observation();
         self.bump();

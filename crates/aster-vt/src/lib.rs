@@ -180,6 +180,7 @@ pub struct Terminal {
     title: Option<String>,
     seq: u64,
     output_seq: u64,
+    publications: u64,
     new_output: bool,
     transport_repaints: bool,
     progress: output_progress::OutputProgress,
@@ -272,7 +273,7 @@ impl Terminal {
         let size = Size::new(size.cols, size.rows);
         let cell = Arc::new(AtomicU32::new(0));
         let listener = Listener { sink, cell: cell.clone(), replaying: Arc::default(), colors: Arc::default() };
-        Self { history_coordinates: (0, 0), term: Term::new(config(&options), &size, listener.clone()), untouched: true, resolved_selection: Default::default(), parser: Default::default(), sync_watched: false, sync_work: 0, pending_clear: None, size, cell, title: None, seq: 0, output_seq: 0, new_output: false, transport_repaints: false, progress: Default::default(), detect_progress: true, clusters: Default::default(), explicit_state: None, progress_working: false, envelope: Default::default(), sniffer: osc::Sniffer::default(), notifications: Default::default(), marks: command_marks::Marks::default(), batch: Default::default(), keyboard: Default::default(), scroll_region: 0..size.rows as i32, cwd: None, cwd_reported: false, cwd_host: String::new(), user_vars: Default::default(), context_generation: 0, search: None, search_candidates: None, selection_from_buffer_match: false, options, listener, recording: None, rewind: Default::default(), archive: Default::default(), graphics: Default::default(), graphics_file: None, image_file_transfer: Default::default(), image_shell: None, row_generations: Vec::new(), graphics_stream: Default::default(), image_decode: Default::default(), multiplexer_integration: true, announcements: None, output_observer: None, inspection: None, matched_lines: None, grid_mask: Default::default(), protected_output: None }
+        Self { history_coordinates: (0, 0), term: Term::new(config(&options), &size, listener.clone()), untouched: true, resolved_selection: Default::default(), parser: Default::default(), sync_watched: false, sync_work: 0, pending_clear: None, size, cell, title: None, seq: 0, output_seq: 0, publications: 0, new_output: false, transport_repaints: false, progress: Default::default(), detect_progress: true, clusters: Default::default(), explicit_state: None, progress_working: false, envelope: Default::default(), sniffer: osc::Sniffer::default(), notifications: Default::default(), marks: command_marks::Marks::default(), batch: Default::default(), keyboard: Default::default(), scroll_region: 0..size.rows as i32, cwd: None, cwd_reported: false, cwd_host: String::new(), user_vars: Default::default(), context_generation: 0, search: None, search_candidates: None, selection_from_buffer_match: false, options, listener, recording: None, rewind: Default::default(), archive: Default::default(), graphics: Default::default(), graphics_file: None, image_file_transfer: Default::default(), image_shell: None, row_generations: Vec::new(), graphics_stream: Default::default(), image_decode: Default::default(), multiplexer_integration: true, announcements: None, output_observer: None, inspection: None, matched_lines: None, grid_mask: Default::default(), protected_output: None }
     }
 
     fn copy_input_policy(&self, fresh: &mut Self) {
