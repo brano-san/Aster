@@ -83,3 +83,12 @@ fn stepping_through_a_stack_is_offered_only_in_a_stack() {
     a.run(Action::StackPanes);
     assert!(steps.iter().all(|action| a.applicable(action)));
 }
+
+#[test]
+fn restarting_telnet_sessions_is_offered_only_with_a_telnet_session() {
+    for (address, telnet) in [("tcp://host:42", false), ("telnet://host", true)] {
+        let mut a = app();
+        a.open_tab(Profile { socket: Some(address.into()), ..Profile::default() });
+        assert_eq!(a.applicable(&Action::RestartTelnet), telnet, "{address}");
+    }
+}

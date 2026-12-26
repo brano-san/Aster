@@ -29,7 +29,7 @@ impl App {
             RestartTab => pane.is_some_and(|p| p.retry_launch.is_some() && !p.profile.viewer),
             RestartSsh => self.panes.values().any(|p| p.profile.ssh.is_some()),
             RestartSerial => self.panes.values().any(|p| p.profile.serial.is_some()),
-            RestartTelnet => self.panes.values().any(|p| p.profile.socket.is_some()),
+            RestartTelnet => self.panes.values().any(|p| p.profile.is_telnet()),
             FillPassword => focus.is_some_and(|id| self.prompts.contains_key(&id)),
             InsertCorrection => pane.is_some_and(|p| p.correction.is_some()),
             StartLogging => focus.is_some_and(|id| self.session_log_job(id, true).is_some()),

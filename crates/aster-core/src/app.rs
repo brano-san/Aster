@@ -1726,8 +1726,7 @@ impl App {
                 let targets: Vec<_> = self.panes.iter().filter(|(_, p)| match action {
                     RestartSsh => p.profile.ssh.is_some(),
                     RestartSerial => p.profile.serial.is_some(),
-                    _ => p.profile.socket.as_deref().and_then(|s| aster_proto::address::parse(s).ok())
-                        .is_some_and(|a| a.protocol == aster_proto::address::Protocol::Telnet),
+                    _ => p.profile.is_telnet(),
                 }).map(|(&id, _)| id).collect();
                 for pane in targets { self.restart_session(pane); }
             }

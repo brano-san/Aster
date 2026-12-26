@@ -276,6 +276,10 @@ impl Profile {
         self.kind() == ProfileKind::Local
     }
 
+    pub(crate) fn is_telnet(&self) -> bool {
+        self.socket.as_deref().and_then(|spec| aster_proto::address::parse(spec).ok()).is_some_and(|address| address.protocol == aster_proto::address::Protocol::Telnet)
+    }
+
     pub(crate) fn is_wsl(&self) -> bool {
         self.id.starts_with("local:wsl") || self.command.rsplit(['/', '\\']).next().is_some_and(|name| name.eq_ignore_ascii_case("wsl.exe") || name.eq_ignore_ascii_case("wsl"))
     }
