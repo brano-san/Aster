@@ -109,7 +109,8 @@ impl Terminal {
 
     pub(crate) fn ordered_text(&mut self, bytes: &[u8], saved: bool, seq: u64, private: bool) {
         if self.batch.images.is_empty() && self.batch.text.is_empty() && (!bytes.starts_with(b"]133;") || self.sync_deadline().is_none()) {
-            return self.dispatch_text(bytes, saved, seq, private);
+            self.dispatch_text(bytes, saved, seq, private);
+            return self.settle_upload();
         }
         let clusters = self.clusters.enabled();
         let Batch { sniffer, work, .. } = &mut self.batch;
@@ -148,6 +149,11 @@ impl Terminal {
             start = at;
         }
         self.publish_text(&batch.text[start..], batch.saved, seq);
+        self.settle_upload();
+    }
+
+    fn settle_upload(&mut self) {
+        if self.graphics.begun_after_held_text && self.sync_deadline().is_none() { self.graphics.begun_after_held_text = false; }
     }
 
     fn publish_text(&mut self, bytes: &[u8], saved: bool, seq: u64) {

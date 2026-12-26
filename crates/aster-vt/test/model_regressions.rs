@@ -95,19 +95,43 @@ fn shrinking_keeps_the_cursor_after_the_last_wide_character() {
 }
 
 #[test]
-fn chunked_image_survives_a_timed_publication_after_a_screen_clear() {
-    let mut counts = Vec::new();
-    for (held, clear) in [(false, true), (true, false), (true, true)] {
+fn an_image_upload_survives_the_publication_of_held_text() {
+    let mut lost = Vec::new();
+    for clear in ["", "\x1b[2J\x1b[H", "\x1b[?1049l", "\x1bc"] { for end in ["none", "timed", "marked", "marked after an image"] {
         let mut t = plain(20, 6, 100);
-        if held { t.feed(b"\x1b[?2026h"); }
-        if clear { t.feed(b"\x1b[2J\x1b[H"); }
+        t.feed(b"\x1b[?1049h");
+        if end != "none" { t.feed(b"\x1b[?2026h"); }
+        if end == "marked after an image" { t.feed(b"\x1b_Ga=q,i=9;\x1b\\"); }
+        t.feed(clear.as_bytes());
         t.feed(b"\x1b_Ga=T,f=24,s=1,v=1,i=4,c=2,r=2,m=1;AQ\x1b\\");
-        if held { t.finish_sync(); }
+        match end {
+            "timed" => { t.finish_sync(); }
+            "none" => {}
+            _ => t.feed(b"\x1b[?2026l"),
+        }
         t.feed(b"\x1b_Gm=0;ID\x1b\\");
-        if held { t.feed(b"\x1b[?2026l"); }
-        counts.push(t.visible_images().count());
-    }
-    assert_eq!(counts, [1, 1, 1]);
+        if t.visible_images().count() != 1 { lost.push((clear, end)); }
+    } }
+    assert!(lost.is_empty(), "{lost:?}");
+}
+
+#[test]
+fn an_upload_left_by_a_full_screen_program_ends_with_it() {
+    for clear in ["\x1b[?1049l", "\x1bc"] { for held in [false, true] {
+        let mut t = plain(20, 6, 100);
+        t.feed(b"\x1b[?1049h");
+        let first = b"\x1b_Ga=T,f=24,s=1,v=1,i=4,c=2,r=2,m=1;AQ\x1b\\";
+        t.feed(first);
+        if held { t.feed(b"\x1b[?2026h"); }
+        t.feed(clear.as_bytes());
+        if held { t.finish_sync(); }
+        assert!(t.graphics.partial.is_none(), "{clear:?} {held}");
+        t.feed(b"\x1b[?1049h\x1b[?2026h");
+        t.feed(first);
+        t.finish_sync();
+        t.feed(clear.as_bytes());
+        assert!(t.graphics.partial.is_none(), "{clear:?} {held}");
+    } }
 }
 
 #[test]
