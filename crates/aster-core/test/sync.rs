@@ -244,7 +244,7 @@ font-size = 15.0
 
 #[test]
 fn a_snapshot_lists_its_sections_and_the_previous_version_reads_it() {
-    let snapshot = extract_at(RICH, &Part::DEFAULT, "desk", 9).unwrap();
+    let snapshot = full_snapshot(RICH, None, &Part::DEFAULT, "", "desk", 9).unwrap();
     assert_eq!(toml::from_str::<Table>(&snapshot).unwrap(), toml::from_str::<Table>(NEW_SNAPSHOT).unwrap());
     let local = "version = 2\n[logging]\nmode = 'plain-text'\n[terminal]\nfont-size = 9.0\n[hotkeys]\ncopy = ['F1']\n[snippets.mine]\ntext = 'x'";
     let merged = before_section_list::merge(local, NEW_SNAPSHOT, &Part::DEFAULT);
@@ -263,14 +263,14 @@ fn a_snapshot_without_the_list_touches_only_the_sections_it_knew() {
     expected["terminal"].as_table_mut().unwrap().insert("font-size".into(), Value::Float(11.0));
     expected.remove("hotkeys");
     assert_eq!(merged, expected);
-    let plan = Plan::new(RICH, Some(old), &Part::ALL, &covered_sections(&Part::ALL, None), "new").unwrap();
+    let plan = Plan::new(RICH, Some(Snapshot { text: old, id: "old" }), &Part::ALL, Some(Base { sections: None, snapshot: "old" }), "new").unwrap();
     assert_eq!(toml::from_str::<Table>(&plan.taken).unwrap(), expected);
     assert_eq!((plan.agreed.contains_key("snippets"), plan.agreed.contains_key("vault"), plan.unpublished), (false, false, true));
 }
 
 #[test]
 fn a_full_snapshot_moves_everything_but_what_belongs_to_the_machine() {
-    let snapshot = extract_at(RICH, &Part::ALL, "desk", 9).unwrap();
+    let snapshot = full_snapshot(RICH, None, &Part::ALL, "", "desk", 9).unwrap();
     let merged: Table = toml::from_str(&merge("[logging]\nfolder = '/var/mine'\n[extensions]\ndisabled = ['y']\n[vault]\nremember-minutes = 8\n[clipboard]\npaste-images = false", &snapshot, &Part::ALL).unwrap()).unwrap();
     assert_eq!((merged["logging"]["folder"].as_str(), merged["logging"]["mode"].as_str()), (Some("/var/mine"), Some("raw-bytes")));
     assert_eq!((merged["extensions"]["disabled"][0].as_str(), merged["extensions"]["index-url"].as_str()), (Some("y"), Some("https://a.example/i.json")));
@@ -281,44 +281,53 @@ fn a_full_snapshot_moves_everything_but_what_belongs_to_the_machine() {
 
 #[test]
 fn the_first_exchange_of_new_sections_keeps_what_only_one_side_has() {
-    let remote = extract_at("[terminal]\nfont-size = 11.0\n[quick-select]\npatterns = ['x']\n[logging]\nmode = 'raw-bytes'\nfile-name = 'a.log'", &Part::DEFAULT, "laptop", 5).unwrap();
-    let covered = covered_sections(&Part::DEFAULT, None);
-    let plan = Plan::new(RICH, Some(&remote), &Part::DEFAULT, &covered, "new").unwrap();
+    let snapshot = |local: &str| full_snapshot(local, None, &Part::DEFAULT, "theirs", "laptop", 5).unwrap();
+    let meet = |remote: &str| Plan::new(RICH, Some(Snapshot { text: remote, id: "seen" }), &Part::DEFAULT, Some(Base { sections: None, snapshot: "seen" }), "new").unwrap();
+    let plan = meet(&snapshot("[terminal]\nfont-size = 11.0\n[quick-select]\npatterns = ['x']\n[logging]\nmode = 'raw-bytes'\nfile-name = 'a.log'"));
     assert_eq!((plan.direction(false, true), plan.direction(false, false), plan.direction(true, true)), (Direction::Download, Direction::Upload, Direction::Conflict));
     assert_eq!(plan.adopted, ["quick-select"]);
     assert!(!plan.agreed.contains_key("snippets") && plan.agreed.contains_key("logging"));
     let merged: Table = toml::from_str(&plan.taken).unwrap();
     assert!(merged.contains_key("snippets") && merged.contains_key("macros") && merged.contains_key("quick-select"));
     assert!(!merged.contains_key("hotkeys"), "sections known before follow the snapshot as they did");
-    let other = extract_at("[snippets.s]\ntext = 'other'", &Part::DEFAULT, "laptop", 5).unwrap();
-    assert_eq!(Plan::new(RICH, Some(&other), &Part::DEFAULT, &covered, "new").unwrap().direction(false, false), Direction::Conflict);
+    assert_eq!(meet(&snapshot("[snippets.s]\ntext = 'other'")).direction(false, false), Direction::Conflict);
 }
 
 #[test]
-fn only_a_section_the_machine_knows_is_announced_as_empty() {
-    let local = "[snippets.s]\ntext = 't'\n[mouse]\n";
-    let announced = |remote: Option<&str>, covered: &[&str]| {
-        let covered = covered.iter().map(|&name| (name.to_owned(), "base".to_owned())).collect();
-        let snapshot = Plan::new(local, remote, &[Part::Terminal], &covered, "new").unwrap().snapshot(&[Part::Terminal], "desk", 3).unwrap();
-        let header = read_header(&toml::from_str(&snapshot).unwrap()).unwrap();
-        header.sections.unwrap().into_iter().map(|(name, origin)| format!("{name} {origin}")).collect::<Vec<_>>()
+fn a_snapshot_keeps_the_labels_and_the_parts_it_had() {
+    let local = "[snippets.s]\ntext = 't'\n[mouse]\n[[groups]]\nid = 'mine'\nname = 'mine'\n";
+    let sent = |remote: Option<&str>| {
+        let remote = remote.map(|text| Snapshot { text, id: "replaced" });
+        let snapshot = Plan::new(local, remote, &[Part::Terminal], None, "new").unwrap().snapshot("desk", 3).unwrap();
+        let (header, values) = read_snapshot(&snapshot).unwrap();
+        (header.parts.unwrap(), header.sections.unwrap().into_iter().map(|(name, origin)| format!("{name} {origin}")).collect::<Vec<_>>(), values)
     };
-    assert_eq!(announced(None, &[]), ["snippets new"]);
-    assert_eq!(announced(None, &["terminal", "power"]), ["power new", "snippets new", "terminal new"]);
-    let remote = "[sync]\nmachine = 'laptop'\nsaved = 5\nschema = 2\nsections = { ssh = 'other', logging = 'other' }\n[logging]\nfile-name = 'a.log'\n";
-    assert_eq!(announced(Some(remote), &["terminal"]), ["logging other", "snippets new", "ssh other", "terminal new"]);
+    let (parts, sections, _) = sent(None);
+    assert_eq!((parts, sections), (vec![Part::Terminal], vec!["snippets new".to_owned()]));
+    let values = "[logging]\nfile-name = 'a.log'\n[[groups]]\nid = 'theirs'\nname = 'theirs'\n[later]\nkey = 1\n";
+    let header = "[sync]\nmachine = 'laptop'\nsaved = 5\nschema = 2\nparts = ['profiles', 'terminal']\n";
+    let (parts, sections, table) = sent(Some(&format!("{header}sections = {{ ssh = 'a', logging = 'b', groups = 'c', later = 'd' }}\n{values}")));
+    assert_eq!((parts, sections), (vec![Part::Profiles, Part::Terminal], ["groups c", "later d", "logging b", "snippets new", "ssh a"].map(str::to_owned).to_vec()));
+    assert_eq!((table["groups"][0]["id"].as_str(), table["later"]["key"].as_integer(), table["logging"]["file-name"].as_str()), (Some("theirs"), Some(1), Some("a.log")));
+    let (parts, sections, table) = sent(Some(&format!("{header}{values}")));
+    assert_eq!((parts, sections.len()), (vec![Part::Profiles, Part::Terminal], 10));
+    assert!(sections.contains(&"groups replaced".to_owned()) && sections.contains(&"snippets new".to_owned()) && !table.contains_key("logging") && !table.contains_key("later"));
 }
 
 #[test]
 fn a_section_sent_anew_by_another_machine_is_met_for_the_first_time() {
-    let direction = |base: &str, remote: &str, value: &str| {
-        let remote = format!("[sync]\nmachine = 'laptop'\nsaved = 5\nschema = 2\nsections = {{ snippets = '{remote}' }}\n{value}");
-        let covered = Sections::from([("snippets".into(), base.into())]);
-        Plan::new("[snippets.s]\ntext = 'mine'\n", Some(&remote), &[Part::Terminal], &covered, "new").unwrap().direction(false, true)
+    let direction = |base: Base, remote: &str, value: &str| {
+        let remote = format!("[sync]\nmachine = 'laptop'\nsaved = 5\nschema = 2\nsections = {{ groups = '{remote}' }}\n{value}");
+        Plan::new("[[groups]]\nid = 'mine'\nname = 'mine'\n", Some(Snapshot { text: &remote, id: "now" }), &[Part::Profiles], Some(base), "new").unwrap().direction(false, true)
     };
-    let theirs = "[snippets.s]\ntext = 'theirs'\n";
-    assert_eq!([direction("a", "a", theirs), direction("a", "a", ""), direction("", "a", "")], [Direction::Download; 3]);
-    assert_eq!((direction("a", "b", theirs), direction("a", "b", "")), (Direction::Conflict, Direction::Upload));
+    let theirs = "[[groups]]\nid = 'theirs'\nname = 'theirs'\n";
+    let sections = Sections::from([("groups".into(), "a".into())]);
+    let current = Base { sections: Some(&sections), snapshot: "before" };
+    assert_eq!([direction(current, "a", theirs), direction(current, "a", "")], [Direction::Download; 2]);
+    assert_eq!((direction(current, "b", theirs), direction(current, "b", "")), (Direction::Conflict, Direction::Upload));
+    let previous = |snapshot| Base { sections: None, snapshot };
+    assert_eq!([direction(previous("before"), "before", theirs), direction(previous("now"), "a", "")], [Direction::Download; 2]);
+    assert_eq!((direction(previous("before"), "a", theirs), direction(previous(""), "a", "")), (Direction::Conflict, Direction::Upload));
 }
 
 #[test]

@@ -302,9 +302,15 @@ struct Header {
 }
 
 impl Header {
-    fn origin(&self, section: &str) -> Option<&str> {
-        self.sections.as_ref().map_or_else(|| UNLISTED_SECTIONS.contains(&section).then_some(""), |sections| sections.get(section).map(String::as_str))
+    fn carries(&self, part: Part) -> bool { self.parts.as_ref().is_none_or(|parts| parts.contains(&part)) }
+
+    fn origins(&self, id: &str) -> Sections {
+        self.sections.clone().unwrap_or_else(|| unlisted_keys(|part| self.carries(part)).map(|key| (key.to_owned(), id.to_owned())).collect())
     }
+}
+
+fn unlisted_keys(selected: impl Fn(Part) -> bool) -> impl Iterator<Item = &'static str> {
+    Part::ALL.into_iter().filter(move |&part| selected(part)).flat_map(Part::keys).copied().filter(|key| UNLISTED_SECTIONS.contains(key))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -343,6 +349,7 @@ pub fn same_snapshot(a: &str, b: &str) -> bool {
         let header = table.get_mut("sync")?.as_table_mut()?;
         header.remove("saved");
         header.remove("machine");
+        if let Some(sections) = header.get_mut("sections").and_then(Value::as_table_mut) { sections.iter_mut().for_each(|(_, origin)| *origin = Value::Boolean(true)); }
         Some(table)
     }
     without_time(a).is_some_and(|a| without_time(b).as_ref() == Some(&a))
@@ -408,76 +415,144 @@ pub fn extract(local_toml: &str, parts: &[Part]) -> String {
 }
 
 pub fn extract_at(local_toml: &str, parts: &[Part], machine: &str, saved: u64) -> Result<String, String> {
-    let sections = parts.iter().flat_map(|part| part.keys()).map(|&key| (key.to_owned(), String::new())).collect();
-    write_snapshot(local_toml, Header { machine: machine.into(), saved, schema: CURRENT, parts: Some(parts.to_vec()), sections: Some(sections) })
+    let values = shared_values(&read_local(local_toml)?, unlisted_keys(|part| parts.contains(&part)))?;
+    write_snapshot(values, Header { machine: machine.into(), saved, schema: CURRENT, parts: Some(parts.to_vec()), sections: None })
 }
 
-pub fn extract_covered(local_toml: &str, parts: &[Part], sections: Option<&Sections>) -> Result<String, String> {
-    write_snapshot(local_toml, Header { machine: String::new(), saved: 0, schema: CURRENT, parts: Some(parts.to_vec()), sections: sections.cloned() })
+pub fn extract_agreed(local_toml: &str, parts: &[Part], sections: Option<&Sections>) -> Result<String, String> {
+    let Some(sections) = sections else { return extract_at(local_toml, parts, "", 0) };
+    toml::to_string(&shared_values(&read_local(local_toml)?, sections.keys().map(String::as_str))?).map_err(|_| invalid_document())
 }
 
-pub fn covered_sections(parts: &[Part], listed: Option<&Sections>) -> Sections {
-    listed.cloned().unwrap_or_else(|| UNLISTED_SECTIONS.iter().filter(|key| parts.iter().any(|part| part.keys().contains(key))).map(|&key| (key.to_owned(), String::new())).collect())
+fn shared_values<'a>(table: &Table, keys: impl Iterator<Item = &'a str>) -> Result<Table, String> {
+    let mut values = Table::new();
+    for key in keys {
+        if let Some(value) = table.get(key).map(|value| filter_shared(key, value)).transpose()?.flatten() { values.insert(key.into(), value); }
+    }
+    Ok(values)
 }
 
-fn write_snapshot(local_toml: &str, header: Header) -> Result<String, String> {
-    let local = read_local(local_toml)?;
-    let mut snapshot = Table::new();
-    for &key in header.parts.iter().flatten().flat_map(|part| part.keys()).filter(|key| header.origin(key).is_some()) {
-        if let Some(value) = local.get(key).map(|value| filter_shared(key, value)).transpose()?.flatten() {
-            snapshot.insert(key.into(), value);
+fn write_snapshot(mut values: Table, header: Header) -> Result<String, String> {
+    values.insert("sync".into(), Value::try_from(header).map_err(|_| invalid_document())?);
+    toml::to_string_pretty(&values).map_err(|_| invalid_document())
+}
+
+fn read_snapshot(text: &str) -> Result<(Header, Table), String> {
+    let values: Table = toml::from_str(text).map_err(|_| invalid_document())?;
+    let header = read_header(&values)?;
+    check_schema(header.schema)?;
+    let Value::Table(values) = config_schema::migrate(Value::Table(values), header.schema) else { return Err(invalid_document()) };
+    Ok((header, values))
+}
+
+#[derive(Clone, Copy)]
+pub struct Snapshot<'a> {
+    pub text: &'a str,
+    pub id: &'a str,
+}
+
+#[derive(Clone, Copy)]
+pub struct Base<'a> {
+    pub sections: Option<&'a Sections>,
+    pub snapshot: &'a str,
+}
+
+impl Base<'_> {
+    fn covers(&self, key: &str) -> bool { self.sections.map_or_else(|| UNLISTED_SECTIONS.contains(&key), |sections| sections.contains_key(key)) }
+
+    fn continues(&self, key: &str, origin: &str, remote: &Header, id: &str) -> bool {
+        self.covers(key) && match self.sections {
+            Some(sections) => remote.sections.is_none() || sections[key] == origin,
+            None => !self.snapshot.is_empty() && (self.snapshot == id || self.snapshot == origin),
         }
     }
-    snapshot.insert("sync".into(), Value::try_from(header).map_err(|_| invalid_document())?);
-    toml::to_string_pretty(&snapshot).map_err(|_| invalid_document())
 }
 
-#[derive(Debug, Default)]
+struct Unselected {
+    parts: Vec<Part>,
+    sections: Sections,
+    values: Table,
+}
+
+impl Unselected {
+    fn new(remote: Option<(&Header, &Table, &Sections)>, parts: &[Part]) -> Self {
+        let own = |key: &str| parts.iter().any(|part| part.keys().contains(&key));
+        let sections: Sections = remote.into_iter().flat_map(|(_, _, origins)| origins).filter(|(key, _)| !own(key)).map(|(key, origin)| (key.clone(), origin.clone())).collect();
+        Self {
+            parts: Part::ALL.into_iter().filter(|&part| parts.contains(&part) || remote.is_some_and(|(header, ..)| header.carries(part))).collect(),
+            values: remote.into_iter().flat_map(|(_, values, _)| values).filter(|(key, _)| sections.contains_key(*key)).map(|(key, value)| (key.clone(), value.clone())).collect(),
+            sections,
+        }
+    }
+
+    fn snapshot(&self, local: &Table, announced: &Sections, machine: &str, saved: u64) -> Result<String, String> {
+        let mut values = shared_values(local, announced.keys().map(String::as_str))?;
+        values.extend(self.values.clone());
+        let sections = announced.iter().chain(&self.sections).map(|(key, origin)| (key.clone(), origin.clone())).collect();
+        write_snapshot(values, Header { machine: machine.into(), saved, schema: CURRENT, parts: Some(self.parts.clone()), sections: Some(sections) })
+    }
+}
+
+pub fn full_snapshot(local_toml: &str, replaced: Option<&str>, parts: &[Part], origin: &str, machine: &str, saved: u64) -> Result<String, String> {
+    let replaced = replaced.and_then(|text| read_snapshot(text).ok()).map(|(header, values)| (header.origins(origin), header, values));
+    let unselected = Unselected::new(replaced.as_ref().map(|(origins, header, values)| (header, values, origins)), parts);
+    let announced = parts.iter().flat_map(|part| part.keys()).map(|&key| (key.to_owned(), origin.to_owned())).collect();
+    unselected.snapshot(&read_local(local_toml)?, &announced, machine, saved)
+}
+
 pub struct Plan {
     pub kept: String,
     pub taken: String,
     pub agreed: Sections,
     pub announced: Sections,
     pub unpublished: bool,
-    adopted: Vec<String>,
+    adopted: Vec<&'static str>,
     differs: bool,
     clash: bool,
+    unselected: Unselected,
 }
 
 impl Plan {
-    pub fn new(local_toml: &str, remote_toml: Option<&str>, parts: &[Part], covered: &Sections, origin: &str) -> Result<Self, String> {
-        let shared = |text: &str| extract_at(text, parts, "", 0).and_then(|text| toml::from_str::<Table>(&text).map_err(|_| invalid_document()));
-        let mine = shared(local_toml)?;
-        let theirs = remote_toml.map(|remote| shared(&merge("", remote, parts)?)).transpose()?.unwrap_or_default();
-        let mut remote: Table = toml::from_str(remote_toml.unwrap_or_default()).map_err(|_| invalid_document())?;
-        let header = remote_toml.map(|_| read_header(&remote)).transpose()?;
-        let mut plan = Self::default();
-        for (part, &key) in parts.iter().flat_map(|part| part.keys().iter().map(move |key| (part, key))) {
-            let carried = header.as_ref().filter(|header| header.parts.as_ref().is_none_or(|parts| parts.contains(part))).and_then(|header| header.origin(key));
-            let known = covered.get(key).is_some_and(|base| carried.is_none_or(|other| base == other || base.is_empty() || other.is_empty()));
+    pub fn new(local_toml: &str, remote: Option<Snapshot>, parts: &[Part], base: Option<Base>, origin: &str) -> Result<Self, String> {
+        let local = read_local(local_toml)?;
+        let remote = remote.map(|remote| read_snapshot(remote.text).map(|(header, values)| (header.origins(remote.id), header, values, remote.id))).transpose()?;
+        let mut plan = Self {
+            kept: String::new(), taken: String::new(), agreed: Sections::new(), announced: Sections::new(), unpublished: false, adopted: Vec::new(), differs: false, clash: false,
+            unselected: Unselected::new(remote.as_ref().map(|(origins, header, values, _)| (header, values, origins)), parts),
+        };
+        let keys = || parts.iter().flat_map(|part| part.keys()).copied();
+        let mine = shared_values(&local, keys())?;
+        let theirs = remote.as_ref().map(|(_, _, values, _)| shared_values(values, keys())).transpose()?.unwrap_or_default();
+        for key in keys() {
             let (own, other) = (mine.get(key), theirs.get(key));
-            if carried.is_some() || known || own.is_some() { plan.announced.insert(key.into(), carried.unwrap_or(origin).into()); }
-            let Some(carried) = carried else {
-                plan.unpublished |= own.is_some();
+            let Some((carried, known, vague)) = remote.as_ref().and_then(|(origins, header, _, id)| {
+                let carried = origins.get(key)?;
+                let vague = other.is_none() && header.sections.is_none() && base.is_some_and(|base| base.snapshot != *id);
+                Some((carried, base.is_some_and(|base| base.continues(key, carried, header, id)), vague))
+            }) else {
+                if own.is_some() {
+                    plan.announced.insert(key.into(), origin.into());
+                    plan.unpublished |= remote.is_some() || base.is_none_or(|base| !base.covers(key));
+                }
                 continue;
             };
+            plan.announced.insert(key.into(), carried.clone());
             if own != other && !known && other.is_none() {
                 plan.unpublished = true;
-            } else {
-                if own != other {
-                    if known { plan.differs = true; } else if own.is_some() { plan.clash = true; } else { plan.adopted.push(key.into()); }
-                }
-                plan.agreed.insert(key.into(), carried.into());
+                continue;
+            }
+            plan.agreed.insert(key.into(), carried.clone());
+            if own != other {
+                if known && !(vague && own.is_some()) { plan.differs = true; } else if own.is_some() { plan.clash = true; } else { plan.adopted.push(key); }
             }
         }
-        let Some(mut header) = header else { return Ok(Self { kept: local_toml.to_owned(), taken: local_toml.to_owned(), ..plan }) };
-        let mut take = |sections: Sections| {
-            header.sections = Some(sections);
-            remote.insert("sync".into(), Value::try_from(&header).map_err(|_| invalid_document())?);
-            merge(local_toml, &toml::to_string(&remote).map_err(|_| invalid_document())?, parts)
+        let take = |keys: &mut dyn Iterator<Item = &str>| {
+            let mut local = local.clone();
+            if let Some((_, _, values, _)) = &remote { replace_sections(&mut local, values, keys)?; }
+            write_local(local)
         };
-        plan.taken = take(plan.agreed.clone())?;
-        plan.kept = if plan.adopted.is_empty() { local_toml.to_owned() } else { take(plan.adopted.iter().map(|name| (name.clone(), String::new())).collect())? };
+        plan.taken = take(&mut plan.agreed.keys().map(String::as_str))?;
+        plan.kept = if plan.adopted.is_empty() { local_toml.to_owned() } else { take(&mut plan.adopted.iter().copied())? };
         Ok(plan)
     }
 
@@ -491,34 +566,32 @@ impl Plan {
         }
     }
 
-    pub fn snapshot(&self, parts: &[Part], machine: &str, saved: u64) -> Result<String, String> {
-        write_snapshot(&self.kept, Header { machine: machine.into(), saved, schema: CURRENT, parts: Some(parts.to_vec()), sections: Some(self.announced.clone()) })
-    }
+    pub fn snapshot(&self, machine: &str, saved: u64) -> Result<String, String> { self.unselected.snapshot(&read_local(&self.kept)?, &self.announced, machine, saved) }
 
-    pub fn sent(&self) -> Sections { self.announced.iter().filter(|(name, _)| !self.adopted.contains(name)).map(|(name, origin)| (name.clone(), origin.clone())).collect() }
+    pub fn sent(&self) -> Sections { self.announced.iter().filter(|(name, _)| !self.adopted.contains(&name.as_str())).map(|(name, origin)| (name.clone(), origin.clone())).collect() }
 }
 
 pub fn merge(local_toml: &str, remote_toml: &str, parts: &[Part]) -> Result<String, String> {
     let mut local = read_local(local_toml)?;
-    let remote: Table = toml::from_str(remote_toml).map_err(|_| invalid_document())?;
-    let header = read_header(&remote)?;
-    check_schema(header.schema)?;
-    let remote = config_schema::migrate(Value::Table(remote), header.schema);
-    for &part in parts {
-        if header.parts.as_ref().is_some_and(|parts| !parts.contains(&part)) { continue; }
-        for &key in part.keys().iter().filter(|key| header.origin(key).is_some()) {
-            let mut next = remote.get(key).map(|value| filter_shared(key, value)).transpose()?.flatten();
-            if let Some(previous) = local.remove(key).and_then(|value| match value { Value::Table(table) => Some(table), _ => None }) {
-                let fields = previous.into_iter().filter(|(field, _)| !shared_field(key, field)).collect::<Table>();
-                if !fields.is_empty() {
-                    let target = next.get_or_insert_with(|| Value::Table(Table::new())).as_table_mut().ok_or_else(invalid_document)?;
-                    target.extend(fields);
-                }
-            }
-            if let Some(value) = next { local.insert(key.into(), value); }
-        }
-    }
+    let (header, values) = read_snapshot(remote_toml)?;
+    let origins = header.origins("");
+    replace_sections(&mut local, &values, &mut parts.iter().flat_map(|part| part.keys()).copied().filter(|&key| origins.contains_key(key)))?;
     write_local(local)
+}
+
+fn replace_sections(local: &mut Table, values: &Table, keys: &mut dyn Iterator<Item = &str>) -> Result<(), String> {
+    for key in keys {
+        let mut next = values.get(key).map(|value| filter_shared(key, value)).transpose()?.flatten();
+        if let Some(previous) = local.remove(key).and_then(|value| match value { Value::Table(table) => Some(table), _ => None }) {
+            let fields = previous.into_iter().filter(|(field, _)| !shared_field(key, field)).collect::<Table>();
+            if !fields.is_empty() {
+                let target = next.get_or_insert_with(|| Value::Table(Table::new())).as_table_mut().ok_or_else(invalid_document)?;
+                target.extend(fields);
+            }
+        }
+        if let Some(value) = next { local.insert(key.into(), value); }
+    }
+    Ok(())
 }
 
 pub fn rebase_settings(base: &crate::config::Config, edited: &crate::config::Config, disk: &crate::config::Config) -> Result<crate::config::Config, String> {

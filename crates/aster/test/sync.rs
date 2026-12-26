@@ -992,11 +992,13 @@ fn the_first_pass_with_a_section_list_loses_nothing_on_either_machine() {
         config.snippets.insert("mine".into(), aster_core::config::Snippet { text: "text".into(), tags: Vec::new() });
         let text = config.to_text();
         fs::write(&path, &text).unwrap();
-        let old = sync::extract_covered(&text, &parts, None).unwrap();
+        let old = sync::extract_at(&text, &parts, "", 0).unwrap();
         store.write("Shared", &old, true, "Laptop").unwrap();
         let base = Baseline { target: baseline_target(&config.sync, "Shared"), local: fingerprint(&old), remote: Some(fingerprint(&old)), saved: Some(3), sections: None };
         write_baseline(&dir.0.join("sync-state.json"), &base).unwrap();
-        if let Some(remote) = remote { store.write("Shared", &sync::extract_at(remote, &parts, "Laptop", 10).unwrap(), false, "Laptop").unwrap(); }
+        let id = fingerprint(&old).to_string();
+        let laptop = |text: &str| sync::Plan::new(text, Some(sync::Snapshot { text: &old, id: &id }), &parts, Some(sync::Base { sections: None, snapshot: &id }), "laptop").unwrap().snapshot("Laptop", 10).unwrap();
+        if let Some(remote) = remote { store.write("Shared", &laptop(remote), false, "Laptop").unwrap(); }
         let run = || perform(&path, &Mutex::new(crate::config_file::ConfigAccess::default()), "Desk", &config.sync, Operation::Automatic).unwrap();
         let report = run();
         let saved = Config::parse(&fs::read_to_string(&path).unwrap()).unwrap();
@@ -1022,7 +1024,7 @@ fn a_chosen_snapshot_keeps_a_section_until_both_sides_have_agreed_on_it() {
     }, ..Default::default() };
     config.snippets.insert("mine".into(), aster_core::config::Snippet { text: "text".into(), tags: Vec::new() });
     fs::write(&path, config.to_text()).unwrap();
-    let remote = sync::extract_at("[terminal]\nfont-size = 20.0\n", &[Part::Terminal], "Laptop", 10).unwrap();
+    let remote = sync::full_snapshot("[terminal]\nfont-size = 20.0\n", None, &[Part::Terminal], "laptop", "Laptop", 10).unwrap();
     store.write("Shared", &remote, true, "Laptop").unwrap();
     let run = |operation| perform(&path, &Mutex::new(crate::config_file::ConfigAccess::default()), "Desk", &config.sync, operation).unwrap();
     for (upload, kept) in [(false, true), (false, true), (true, false)] {

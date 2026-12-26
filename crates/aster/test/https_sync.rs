@@ -235,11 +235,12 @@ fn the_first_https_pass_with_a_section_list_asks_only_about_a_real_difference() 
         let mut config = aster_core::config::Config::parse(&std::fs::read_to_string(fixture.config()).unwrap()).unwrap();
         config.font.thicken = true;
         std::fs::write(fixture.config(), config.to_text()).unwrap();
-        let old = sync::extract_covered(&config.to_text(), &fixture.prefs.parts, None).unwrap();
+        let old = sync::extract_at(&config.to_text(), &fixture.prefs.parts, "", 0).unwrap();
         fixture.store(old.clone());
         let base = Baseline { tag: Some("\"1\"".into()), local: digest(&old), target: target(&fixture.prefs), saved: Some(3), sections: None };
         save(&fixture.state(), &base).unwrap();
-        if let Some(remote) = remote { fixture.store(sync::extract_at(remote, &fixture.prefs.parts, "Laptop", 7).unwrap()); }
+        let laptop = |text: &str| sync::Plan::new(text, Some(sync::Snapshot { text: &old, id: "\"1\"" }), &fixture.prefs.parts, Some(sync::Base { sections: None, snapshot: "\"1\"" }), "laptop").unwrap().snapshot("Laptop", 10).unwrap();
+        if let Some(remote) = remote { fixture.store(laptop(remote)); }
         let result = fixture.automatic();
         assert_eq!(result.is_err(), conflict);
         let config = aster_core::config::Config::parse(&std::fs::read_to_string(fixture.config()).unwrap()).unwrap();

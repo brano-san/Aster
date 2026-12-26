@@ -142,7 +142,7 @@ fn pass(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machine: 
     let (local, config) = crate::config_file::with_access(access, |guard| guard.load_sync(path))?;
     if !prefs.same_target(&config.sync) || operation == Operation::Automatic && !config.sync.automatic { return Err(Issue::Changed); }
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-    let mark = |text: &str, sections: Option<&sync::Sections>| sync::extract_covered(text, &prefs.parts, sections).map(|text| digest(&text)).map_err(Issue::Snapshot);
+    let mark = |text: &str, sections: Option<&sync::Sections>| sync::extract_agreed(text, &prefs.parts, sections).map(|text| digest(&text)).map_err(Issue::Snapshot);
     let sent_path = path.with_file_name(format!("sync-https-{}.pending.json", digest(url)));
     let state = load::<Baseline>(&state_path)?;
     let sent = load::<Sent>(&sent_path)?.flatten().filter(|sent| sent.target == target(prefs));
@@ -156,9 +156,10 @@ fn pass(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machine: 
     let received = delivered.is_some();
     let stored = delivered.or(state.flatten());
     let base = stored.as_ref().filter(|base| base.target == target(prefs));
-    let covered = base.map(|base| sync::covered_sections(&prefs.parts, base.sections.as_ref())).unwrap_or_default();
     let origin = crate::sync::new_origin();
-    let plan = |remote: Option<&Document>| sync::Plan::new(&local, remote.map(|doc| doc.text.as_str()), &prefs.parts, &covered, &origin).map_err(Issue::Snapshot);
+    let ids = [remote.as_ref().and_then(|doc| doc.tag.as_deref()), base.and_then(|base| base.tag.as_deref())].map(Option::unwrap_or_default);
+    let agreed = base.map(|base| sync::Base { sections: base.sections.as_ref(), snapshot: ids[1] });
+    let plan = |remote: Option<&Document>| sync::Plan::new(&local, remote.map(|doc| sync::Snapshot { text: &doc.text, id: ids[0] }), &prefs.parts, agreed, &origin).map_err(Issue::Snapshot);
     let upload = matches!(operation, Operation::Upload { .. } | Operation::KeepLocal(_));
     let plan = plan(remote.as_ref()).or_else(|error| if upload { plan(None) } else { Err(error) })?;
     let local_changed = base.map(|base| Ok::<_, Issue>(mark(&local, base.sections.as_ref())? != base.local)).transpose()?.unwrap_or(true);
@@ -186,7 +187,7 @@ fn pass(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machine: 
                 _ => stored.as_ref().and_then(|b| b.tag.as_deref()).or(tag.as_deref()),
             };
             check()?;
-            let snapshot = plan.snapshot(&prefs.parts, machine, now).map_err(Issue::Snapshot)?;
+            let snapshot = plan.snapshot(machine, now).map_err(Issue::Snapshot)?;
             let sections = plan.sent();
             save(&sent_path, &Sent { text: digest(&snapshot), local: mark(&local, Some(&sections))?, target: target(prefs), sections: Some(sections) })?;
             tag = write(&request, &snapshot, expected)?;

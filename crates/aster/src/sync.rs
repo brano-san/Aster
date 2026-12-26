@@ -174,12 +174,14 @@ fn pass(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machine: 
     let sent = read(&sent_path)?.as_deref().and_then(|text| matching_baseline(text, preferences, primary, target))
         .filter(|sent| sent.remote.is_some() && sent.remote == stored.as_deref().map(fingerprint));
     let base = sent.as_ref().or(baseline.as_ref());
-    let covered = base.map(|base| sync::covered_sections(parts, base.sections.as_ref())).unwrap_or_default();
     let origin = new_origin();
-    let mark = |text: &str, sections: Option<&sync::Sections>| sync::extract_covered(text, parts, sections).map(fingerprint).map_err(Issue::Snapshot);
-    let plan = |remote: Option<&str>| sync::Plan::new(&local, remote, parts, &covered, &origin).map_err(Issue::Snapshot);
+    let mark = |text: &str, sections: Option<&sync::Sections>| sync::extract_agreed(text, parts, sections).map(fingerprint).map_err(Issue::Snapshot);
+    let ids = [stored.as_deref().map(fingerprint), base.and_then(|base| base.remote)].map(|id| id.map(|id| id.to_string()).unwrap_or_default());
+    let agreed = base.map(|base| sync::Base { sections: base.sections.as_ref(), snapshot: &ids[1] });
+    let plan = |remote: Option<&str>| sync::Plan::new(&local, remote.map(|text| sync::Snapshot { text, id: &ids[0] }), parts, agreed, &origin).map_err(Issue::Snapshot);
+    let full = |replaced: Option<&str>| sync::full_snapshot(&local, replaced, parts, &origin, machine, now).map_err(Issue::Snapshot);
     let send = |plan: &sync::Plan| {
-        let snapshot = plan.snapshot(parts, machine, now).map_err(Issue::Snapshot)?;
+        let snapshot = plan.snapshot(machine, now).map_err(Issue::Snapshot)?;
         if let Some(sent) = &sent { write_baseline(&state_path, &Baseline { target, ..sent.clone() })?; }
         let sections = plan.sent();
         write_baseline(&sent_path, &Baseline { target, local: mark(&local, Some(&sections))?, remote: Some(fingerprint(&snapshot)), saved: Some(now), sections: Some(sections) })?;
@@ -194,7 +196,7 @@ fn pass(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machine: 
             let direction = if stored.is_some() {
                 plan.direction(edited.unwrap_or(false), base.is_some_and(|base| base.remote != current_remote))
             } else {
-                sync::decide(edited.unwrap_or(true), false)
+                plan.direction(edited.unwrap_or(true), false)
             };
             match direction {
                 Direction::Nothing => {
@@ -211,8 +213,7 @@ fn pass(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machine: 
                 }
                 Direction::Conflict | Direction::Download => {
                     if direction == Direction::Conflict {
-                        let snapshot = plan.snapshot(parts, machine, now).map_err(Issue::Snapshot)?;
-                        report.conflict = Some(conflict_copy(&store, primary, &snapshot, machine, now)?);
+                        report.conflict = Some(conflict_copy(&store, primary, &full(None)?, machine, now)?);
                     }
                     report.applied = true;
                     report.saved = Some(now);
@@ -221,28 +222,34 @@ fn pass(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machine: 
                 }
             }
         }
-        Operation::Upload { name, new } => {
-            let own = name == primary;
-            let plan = plan(stored.as_deref().filter(|_| own)).or_else(|_| plan(None))?;
-            if own {
-                let snapshot = send(&plan)?;
-                store.write_snapshot(&name, &snapshot, new, machine, Some(stored.as_deref()))?;
-                current_remote = Some(fingerprint(&snapshot));
-            } else {
-                store.write(&name, &plan.snapshot(parts, machine, now).map_err(Issue::Snapshot)?, new, machine)?;
-                current_remote = None;
-            }
+        Operation::Upload { name, new } if name == primary => {
+            let plan = plan(stored.as_deref()).or_else(|_| plan(None))?;
+            let snapshot = send(&plan)?;
+            store.write_snapshot(&name, &snapshot, new, machine, Some(stored.as_deref()))?;
+            current_remote = Some(fingerprint(&snapshot));
             report.saved = Some(now);
             (plan.kept, plan.announced)
         }
+        Operation::Upload { name, new } => {
+            let replaced = store.read(&name)?;
+            store.write_snapshot(&name, &full(replaced.as_deref())?, new, machine, Some(replaced.as_deref()))?;
+            current_remote = None;
+            report.saved = Some(now);
+            (local.clone(), Default::default())
+        }
         Operation::Download(name) => {
-            let remote = if name == primary { stored } else { store.read(&name)? }.ok_or(Issue::Missing)?;
-            let plan = plan(Some(&remote))?;
-            if name != primary { current_remote = None; }
+            let own = name == primary;
+            let remote = if own { stored } else { store.read(&name)? }.ok_or(Issue::Missing)?;
             report.applied = true;
             report.saved = Some(now);
-            unpublished = plan.unpublished && preferences.automatic && name == primary;
-            (plan.taken, plan.agreed)
+            if own {
+                let plan = plan(Some(&remote))?;
+                unpublished = plan.unpublished && preferences.automatic;
+                (plan.taken, plan.agreed)
+            } else {
+                current_remote = None;
+                (sync::merge(&local, &remote, parts).map_err(Issue::Snapshot)?, Default::default())
+            }
         }
         Operation::KeepLocal(_) => return Err(Issue::Changed),
         Operation::List | Operation::Delete(_) => unreachable!(),
