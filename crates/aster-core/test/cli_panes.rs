@@ -71,6 +71,10 @@ fn masked_cli_tail_preserves_private_key_context() {
     assert_eq!(pane.text(Some(1)), "[redacted]");
     assert_eq!(pane.raw_text(Some(1)), "YWJjZA==");
     assert!(pane.text(None).contains("TOKEN=[redacted]"));
+    app.open_default_tab();
+    let pane = app.cli_panes().pop().unwrap();
+    pane.terminal.lock().feed("MIIEvQIBADANBgkqhkiG9w0BAQEFAASC\r\n".repeat(3).as_bytes());
+    assert!(!pane.text(None).contains("MIIEvQ"));
 }
 
 #[test]

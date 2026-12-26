@@ -733,3 +733,23 @@ fn copies_and_tails_hide_a_key_without_its_first_line() {
     let terminal = Arc::new(aster_vt::FairMutex::new(vt));
     for count in [2, usize::MAX] { assert!(!patterns.terminal_tail(&terminal, count).contains("MIIEvQ")); }
 }
+
+#[test]
+fn the_whole_text_and_an_archive_hide_a_key_without_its_first_line() {
+    let patterns = Patterns::compile(&[]).0;
+    let body: String = (0..20).map(|i| key_line(i, 64) + "\r\n").collect();
+    let text = format!("{body}-----END PRIVATE KEY-----\r\ntoken=sample\r\nplain\r\n");
+    let mut exported = Vec::new();
+    patterns.write_redacted(text.as_bytes(), &mut exported).unwrap();
+    let hidden = "[redacted]\r\n".repeat(21) + "token=[redacted]\r\nplain\r\n";
+    assert_eq!(String::from_utf8(exported).unwrap(), hidden);
+    assert_eq!(patterns.redact_buffer(&text.replace("\r\n", "\n")), hidden.replace("\r\n", "\n"));
+}
+
+#[test]
+fn a_long_archive_is_exported_whole() {
+    let text: String = (0..3000).map(|i| format!("{i} строка вывода\n")).collect();
+    let mut exported = Vec::new();
+    Patterns::compile(&[]).0.write_redacted(text.as_bytes(), &mut exported).unwrap();
+    assert!(exported == text.as_bytes());
+}

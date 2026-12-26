@@ -338,6 +338,10 @@ impl Patterns {
         self.redact_from(text, PemState::default())
     }
 
+    pub(crate) fn redact_buffer(&self, text: &str) -> String {
+        self.redact_from(text, PemState::opening(text.split('\n')))
+    }
+
     fn redact_from(&self, text: &str, mut pem: PemState) -> String {
         let mut result = String::with_capacity(text.len());
         for (index, line) in text.split('\n').enumerate() {
@@ -480,10 +484,13 @@ impl Patterns {
     }
 
     pub fn write_redacted(&self, mut source: impl std::io::BufRead, output: impl std::io::Write) -> std::io::Result<()> {
-        use std::io::Write;
+        use std::io::{Read, Write};
         let mut output = std::io::BufWriter::with_capacity(8192, output);
+        let mut head = Vec::new();
+        source.by_ref().take(OPENING_BYTES as u64).read_to_end(&mut head)?;
+        let mut pem = PemState::opening(String::from_utf8_lossy(&head).split('\n'));
+        let mut source = head.chain(source);
         let mut bytes = Vec::new();
-        let mut pem = PemState::default();
         while let Some(newline) = crate::archive_lines::read(&mut source, &mut bytes, crate::archive_lines::LIMIT)? {
             let line = std::str::from_utf8(&bytes).map_err(std::io::Error::other)?;
             let body = line.trim_end_matches('\r');
