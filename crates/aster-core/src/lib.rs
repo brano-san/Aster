@@ -30,6 +30,7 @@ pub mod debug_output;
 pub mod environment;
 mod config_editor;
 pub mod config_notice;
+pub mod config_text;
 mod terminal_events;
 mod close_probe;
 mod editor_lines;

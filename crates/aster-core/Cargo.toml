@@ -16,3 +16,4 @@ aster-vt.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 toml = { workspace = true, features = ["display"] }
+toml_edit = { version = "0.25", default-features = false, features = ["parse", "display"] }

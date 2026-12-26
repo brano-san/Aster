@@ -209,7 +209,7 @@ pub fn read_initial(path: &Path) -> io::Result<(String, bool)> {
             match fs::read_to_string(path) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     let config = Config::default();
-                    write_config(path, &config, None, None)?;
+                    write_config(path, &config, None, None, None)?;
                     Ok((config.to_text(), true))
                 }
                 result => result.map(|text| (text, false)),
@@ -373,7 +373,7 @@ impl ConfigAccess {
             None => return Err(io::Error::new(io::ErrorKind::NotFound, "encrypted configuration is missing")),
         };
         config.vault.encrypt_config = self.cipher.is_some();
-        write_config(path, config, self.cipher.as_ref(), existing.as_deref())
+        write_config(path, config, self.cipher.as_ref(), existing.as_deref(), existing.as_deref().map(|disk| self.plain_text(disk)).transpose()?.as_deref())
     }
 
     pub fn save_vault(&mut self, path: &Path, expected: &str, sealed: &str, rekey: Option<&str>) -> io::Result<bool> {
@@ -389,7 +389,7 @@ impl ConfigAccess {
         if self.cipher.is_some() && sealed.is_empty() {
             config.vault.sealed.clear();
             config.vault.encrypt_config = false;
-            write_config(path, &config, None, Some(&disk))?;
+            write_config(path, &config, None, Some(&disk), Some(&text))?;
             self.cipher = None;
         } else {
             let updated = Config::replace_vault_seal(&text, sealed)
@@ -415,7 +415,7 @@ impl ConfigAccess {
         if config.vault.encrypt_config != enabled {
             let cipher = enabled.then(|| ConfigCipher::try_new(passphrase)).transpose().map_err(|_| VaultIssue::SaveFailed)?;
             config.vault.encrypt_config = enabled;
-            write_config(path, &config, cipher.as_ref(), Some(&disk)).map_err(|_| VaultIssue::SaveFailed)?;
+            write_config(path, &config, cipher.as_ref(), Some(&disk), self.plain_text(&disk).ok().as_deref()).map_err(|_| VaultIssue::SaveFailed)?;
             self.cipher = cipher;
         }
         Ok(())
@@ -460,7 +460,7 @@ impl ConfigAccess {
         expect_source(Some(&current), Some(expected))?;
         ensure_writable(&self.parse_document(path, &current).map_err(invalid_data)?)?;
         if current != text {
-            write_document(path, text, self.cipher.as_ref(), Some(Some(&disk)))?;
+            write_document(path, &commented(Some(&current), text.to_owned()), self.cipher.as_ref(), Some(Some(&disk)))?;
         }
         Ok(())
     }
@@ -512,13 +512,17 @@ pub fn write_defaults(dir: &Path) -> io::Result<PathBuf> {
     Ok(path)
 }
 
-fn write_config(path: &Path, config: &Config, cipher: Option<&ConfigCipher>, expected: Option<&str>) -> io::Result<()> {
+fn write_config(path: &Path, config: &Config, cipher: Option<&ConfigCipher>, expected: Option<&str>, source: Option<&str>) -> io::Result<()> {
     ensure_writable(config)?;
-    let text = config.to_text();
+    let text = commented(source, config.to_text());
     if text.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "could not serialize configuration"));
     }
     write_document(path, &text, cipher, Some(expected))
+}
+
+fn commented(source: Option<&str>, text: String) -> String {
+    source.filter(|source| source.contains('#')).and_then(|source| aster_core::config_text::keep_comments(source, &text)).unwrap_or(text)
 }
 
 fn save_error<E>(_: E) -> io::Error { io::Error::other(VaultIssue::SaveFailed.message()) }

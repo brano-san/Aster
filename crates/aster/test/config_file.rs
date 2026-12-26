@@ -271,7 +271,7 @@ fn concurrent_settings_save_cannot_overwrite_a_new_encrypted_config() {
     config.vault.encrypt_config = true;
     let cipher = ConfigCipher::new("master");
     let current = fs::read_to_string(&path).unwrap();
-    write_config(&path, &config, Some(&cipher), Some(&current)).unwrap();
+    write_config(&path, &config, Some(&cipher), Some(&current), None).unwrap();
     drop(lock);
     assert!(finish.recv_timeout(std::time::Duration::from_secs(5)).unwrap().is_err());
     other.join().unwrap();
@@ -657,4 +657,32 @@ fn a_missing_file_is_told_apart_from_one_that_blocks_saving() {
     writes.read(ConfigStatus::Unreadable("broken".into()));
     writes.commit(0, Some("refused".into()));
     assert!(writes.read(ConfigStatus::Missing), "a refused change can be written once the broken file is gone");
+}
+
+#[test]
+fn comments_survive_a_save_from_the_window_a_sync_and_encryption() {
+    let dir = ConfigDir::new("comments");
+    let path = dir.file();
+    let sealed = Vault::default().seal("master");
+    let source = format!("# mine\nversion = 2\n\n[terminal]\nfont-size = 12.0 # points\n\n[vault]\nsealed = \"{sealed}\"\n");
+    fs::write(&path, &source).unwrap();
+    let mut access = ConfigAccess::default();
+    let base = access.load(&path).unwrap();
+    let mut next = base.clone();
+    next.terminal.font_size = 20.0;
+    access.save_settings(&path, &mut next, "", Some(&base)).unwrap();
+    let saved = fs::read_to_string(&path).unwrap();
+    assert_eq!(saved, source.replace("12.0", "20.0"));
+    let remote = aster_core::sync::extract("[terminal]\nfont-size = 9.0\n", &[aster_core::sync::Part::Terminal]);
+    let merged = aster_core::sync::merge(&saved, &remote, &[aster_core::sync::Part::Terminal]).unwrap();
+    access.save_sync(&path, &saved, &merged).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), source.replace("12.0", "9.0"));
+    access.set_encryption(&path, &sealed, "master", true).unwrap();
+    let (text, config) = access.load_document(&path).unwrap();
+    assert!(text.starts_with("# mine\n") && text.contains("# points"));
+    let base = config.unwrap();
+    let mut next = base.clone();
+    next.terminal.font_size = 21.0;
+    access.save_settings(&path, &mut next, "", Some(&base)).unwrap();
+    assert!(access.load_document(&path).unwrap().0.contains("font-size = 21.0 # points"));
 }
