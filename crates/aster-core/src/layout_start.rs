@@ -198,6 +198,7 @@ impl App {
         let pane = self.panes.get_mut(&pane)?;
         let scripted = pane.profile.stream.as_ref().and_then(|stream| stream.login.as_ref()).is_some_and(|steps| !steps.is_empty());
         pane.login = scripted.then(Default::default);
+        pane.login_prompt = 0;
         pane.login.clone()
     }
 
@@ -237,10 +238,14 @@ impl App {
         for (&id, pane) in &mut self.panes {
             if !pane.layout_ready() { continue; }
             let t = pane.terminal.lock();
-            let prompt = t.prompt_serial() != 0;
+            let login = pane.login_running();
+            if !login && pane.login.take().is_some() {
+                pane.login_prompt = t.prompt_serial();
+                pane.layout_due = None;
+            }
+            let prompt = t.prompt_serial() != pane.login_prompt;
             if !prompt && pane.profile.is_local() && pane.pid.is_none() { continue; }
             let integrated = pane.profile.shell_integration.unwrap_or(pane.profile.is_local() && self.config.terminal.shell_integration);
-            let login = pane.login_running();
             let latest = now + if login { LOGIN_WAIT } else { Duration::from_secs(if integrated { 10 } else { 1 }) };
             let due = pane.layout_due.map_or(latest, |due| due.min(latest));
             pane.layout_due = Some(due);

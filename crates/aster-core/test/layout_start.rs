@@ -112,6 +112,29 @@ fn layout_commands_wait_for_the_end_of_the_login_script() {
 }
 
 #[test]
+fn layout_commands_wait_for_a_prompt_newer_than_the_login_script() {
+    for newer in [true, false] {
+        let (mut app, id, login) = scripted_layout_pane();
+        let now = app.clock();
+        let at = |millis| now + Duration::from_millis(millis);
+        let feed = |app: &App, bytes: &[u8]| app.terminal(id).unwrap().lock().feed(bytes);
+        feed(&app, b"\x1b]133;A\x07$ ssh inner\r\n");
+        app.start_layout_commands(now);
+        login.store(true, std::sync::atomic::Ordering::Release);
+        for millis in [29_900, 30_100] { app.start_layout_commands(at(millis)); }
+        assert_eq!(typed(&mut app), "");
+        feed(&app, b"ann@inner's password: ");
+        app.start_layout_commands(at(30_900));
+        assert_eq!(typed(&mut app), "");
+        feed(&app, if newer { b"\r\n\x1b]133;A\x07$ " } else { b"\r\n$ " });
+        app.start_layout_commands(at(30_901));
+        assert_eq!(typed(&mut app), if newer { "build\r" } else { "" });
+        app.start_layout_commands(at(31_150));
+        assert_eq!(typed(&mut app), if newer { "" } else { "build\r" });
+    }
+}
+
+#[test]
 fn layout_commands_are_sent_after_a_login_script_that_never_finishes() {
     let (mut app, id, _login) = scripted_layout_pane();
     let now = app.clock();
