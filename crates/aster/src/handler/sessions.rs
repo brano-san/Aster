@@ -11,14 +11,6 @@ fn clear_on_connect(terminal: &aster_core::app::Shared, enabled: bool, waker: im
 }
 
 impl<P: Platform> Handler<P> {
-    pub(super) fn export(&mut self, id: WindowId, pane: PaneId, save: impl FnOnce(&State<P>, aster_core::app::Shared, aster_core::app::Wake)) {
-        let Some(state) = self.windows.get_mut(&id) else { return };
-        let Some(terminal) = state.app.terminal(pane).cloned() else { return };
-        if !self.exports.start(pane, state.flow.completion(), |wake| save(state, terminal, wake)) {
-            state.app.extension_action(aster_core::extensions::Action::Notify(aster_core::i18n::t("Please wait…").into()));
-        }
-    }
-
     pub(super) fn queue_input(&mut self, id: WindowId, pane: PaneId, origin: Option<PaneId>, input: crate::session::SessionInput) -> bool {
         if let Some(session) = self.sessions.get(&(id, pane)) { return session.input(input); }
         let Some(pending) = self.local_spawns.pending((id, pane)) else { return false };
@@ -174,7 +166,7 @@ impl<P: Platform> Handler<P> {
         }
     }
 
-    pub(super) fn start_serial(&mut self, window: WindowId, pane: PaneId, terminal: aster_core::app::Shared) {
+    fn start_serial(&mut self, window: WindowId, pane: PaneId, terminal: aster_core::app::Shared) {
         let start = self.session_start(window, pane);
         let wake = start.flow.completion();
         let screen = terminal.clone();
@@ -270,24 +262,6 @@ impl<P: Platform> Handler<P> {
         }));
         crate::session::Start { log, log_job: state.app.take_initial_log_job(pane), flow: state.flow.clone(), raw_output,
             window, pane, downloads: self.downloads.clone(), exits: self.exit_tx.clone(), notes: self.note_tx.clone() }
-    }
-
-    pub(super) fn start_suggestion(&mut self) {
-        let Some((job, stopped)) = self.tasks.suggestions.next() else { return };
-        let crate::latest::Job { window, pane, request: seq, data: (generation, word) } = job;
-        self.store_events.request("aster-executable", word, move |word| {
-            let name = crate::executable_names::find(&word).filter(|_| !stopped.load(std::sync::atomic::Ordering::Acquire));
-            StoreEvent::Executable(window, pane, generation, seq, name)
-        }, |_, _| StoreEvent::Executable(window, pane, generation, seq, None));
-    }
-
-    pub(super) fn start_status_checks(&mut self) {
-        while let Some((job, stopped)) = self.tasks.status.next() {
-            let crate::latest::Job { window, pane, request, data: dir } = job;
-            self.store_events.request("aster-git", dir,
-                move |dir| StoreEvent::GitStatus(window, pane, request, crate::git_info::read::<P>(&dir, stopped)),
-                |_, _| StoreEvent::GitStatus(window, pane, request, None));
-        }
     }
 
     pub(super) fn drain_local_spawns(&mut self) {
@@ -450,6 +424,151 @@ impl<P: Platform> Handler<P> {
             self.serials.remove(&(wid, pane));
             if let Some(s) = self.windows.get_mut(&wid) {
                 s.app.exited(pane, code);
+            }
+        }
+    }
+
+    pub(super) fn stream_paste(&mut self, id: WindowId, pane: PaneId, origin: PaneId, job: aster_core::paste_stream::PasteJob) {
+        if self.serials.get(&(id, pane)).is_none_or(|s| matches!(s.keys(&[]), crate::serial::KeysAction::Write)) {
+            let input = crate::session::SessionInput::Paste(job);
+            self.queue_input(id, pane, Some(origin), input);
+        }
+    }
+
+    pub(super) fn write_input(&mut self, id: WindowId, pane: PaneId, origin: Option<PaneId>, bytes: Vec<u8>) {
+        use crate::serial::KeysAction;
+        match self.serials.get(&(id, pane)).map(|s| s.keys(&bytes)) {
+            Some(KeysAction::Reconnect) => {
+                if let Some(state) = self.windows.get_mut(&id) { state.app.serial_reconnecting(pane); }
+                if let Some(terminal) = self.windows.get(&id).and_then(|s| s.app.terminal(pane)).cloned() {
+                    self.start_serial(id, pane, terminal);
+                }
+            }
+            Some(KeysAction::Close) => {
+                if let Some(s) = self.windows.get_mut(&id) {
+                    s.app.close_pane(pane);
+                }
+            }
+            Some(KeysAction::Ignore) => {}
+            Some(KeysAction::Write) | None => {
+                self.queue_input(id, pane, origin, crate::session::SessionInput::Keys(bytes));
+            }
+        }
+    }
+
+    pub(super) fn list_serial_ports(&mut self, id: WindowId, pane: PaneId) {
+        let scan = self.scans.start((id, pane));
+        let events = self.store_events.clone();
+        let job = std::thread::Builder::new().name("aster-serial-ports".into()).spawn(move || {
+            events.post(serial_scan_result(id, pane, scan, crate::serial::ports()));
+        });
+        if let Err(e) = job { self.store_events.post(StoreEvent::SerialPorts(id, pane, scan, Err(e))); }
+    }
+
+    pub(super) fn resize_session(&mut self, id: WindowId, pane: PaneId, cols: u16, rows: u16) {
+        if let Some(s) = self.sessions.get(&(id, pane)) {
+            s.pty.resize(cols, rows);
+        } else if let Some(pending) = self.local_spawns.pending((id, pane)) {
+            pending.size = Some((cols, rows));
+        }
+    }
+
+    pub(super) fn kill_session(&mut self, id: WindowId, pane: PaneId, host_id: Option<u64>) {
+        self.local_spawns.take_pending((id, pane));
+        self.serials.remove(&(id, pane));
+        self.remotes.remove(&(id, pane));
+        self.stop_session(id, pane, host_id, false);
+    }
+
+    pub(super) fn answer_ssh_prompt(&self, id: WindowId, pane: PaneId, answer: aster_proto::ssh::InteractiveAnswer) {
+        if let Some(remote) = self.remotes.get(&(id, pane)) {
+            let message = if answer.answers.is_none() { aster_ssh::console::Input::Close } else { aster_ssh::console::Input::Interactive(answer) };
+            let _ = remote.input.send(message);
+        }
+    }
+
+    pub(super) fn open_remote_shell(&mut self, id: WindowId, pane: PaneId, command: aster_proto::remote_shell::Command) {
+        let owner = self.pane_owner(id, pane);
+        if !self.remotes.get(&(owner, pane)).is_some_and(|remote| remote.input.send(aster_ssh::console::Input::RemoteShell(command)).is_ok()) {
+            if let Some(w) = self.windows.get_mut(&id) { w.app.remote_shell_unavailable(); }
+        }
+    }
+
+    pub(super) fn list_pane_windows(&mut self, id: WindowId, pane: PaneId) {
+        let mut rows: Vec<_> = self.windows.iter().filter(|(other, _)| **other != id)
+            .map(|(&other, state)| (other, state.app.active_title())).collect();
+        rows.sort_by_key(|r| r.0);
+        if let Some(source) = self.windows.get_mut(&id) { source.app.pane_windows(pane, rows); }
+    }
+
+    pub(super) fn open_pane_window(&mut self, window: &Win<P>, pane: PaneId, point: Option<(i32, i32)>) {
+        let id = window.id();
+        let placement = point.and_then(|(dx, dy)| window.screen_position().map(|(x, y)| aster_platform::Placement {
+            x: x.saturating_add(dx), y: y.saturating_add(dy), maximized: false, ..window.placement()
+        }));
+        let request = self.window_content.add(id, WindowContent::Pane(id, pane));
+        window.open_window_for(request, WindowOptions { frame: self.config.appearance.window_frame, title: "Aster".into(), placement, dark: window.is_dark_mode(), visible: true });
+    }
+
+    pub(super) fn prepare_environment(&self, id: WindowId, pane: PaneId, generation: u64, shell: aster_core::env_sets::Shell, set: aster_core::env_sets::Set) {
+        let secrets = self.window_secrets(id);
+        self.store_events.request("aster-env-set", set,
+            move |set| StoreEvent::EnvSet(id, pane, generation, crate::environment_set::prepare::<P>(shell, set, secrets)),
+            |_, _| StoreEvent::EnvSet(id, pane, generation, None));
+    }
+
+    pub(super) fn request_files(&mut self, id: WindowId, pane: PaneId, request: aster_core::files::FileRequest) {
+        let failed = request.failure(aster_core::i18n::t("the connection is closed").into());
+        if matches!(request, aster_core::files::FileRequest::View { preview: true, .. }) {
+            if let Some(state) = self.windows.get_mut(&id) {
+                if let Some(old) = state.preview.replace(pane).filter(|old| *old != pane) {
+                    if let Some(remote) = self.remotes.get_mut(&(id, old)) { remote.cancel_preview(); }
+                }
+            }
+        }
+        let sent = self.remotes.get_mut(&(id, pane)).is_some_and(|r| r.submit(request, &self.downloads, &failed));
+        if !sent {
+            if let Some(s) = self.windows.get_mut(&id) {
+                s.app.files_reply(pane, failed);
+            }
+        }
+    }
+
+    pub(super) fn environment_prepared(&mut self, id: WindowId, pane: PaneId, generation: u64, prepared: Option<crate::environment_set::Prepared>) {
+        let Some(state) = self.windows.get_mut(&id) else { return };
+        if !state.app.env_target(pane, generation) { state.app.env_set_failed(); return; }
+        let events = self.store_events.clone();
+        if !self.sessions.get(&(id, pane)).zip(prepared).is_some_and(|(session, env)| session.apply_environment(env, move || events.post(StoreEvent::EnvSet(id, pane, generation, None)))) {
+            state.app.env_set_failed();
+        }
+    }
+
+    pub(super) fn stream_connected(&mut self, id: WindowId, pane: PaneId) {
+        if let Some(session) = self.sessions.get(&(id, pane)) {
+            if session.connection.as_ref().is_some_and(crate::session::ConnectionNotice::take) {
+                if let Some(state) = self.windows.get_mut(&id) { state.app.group_result(pane, true); }
+            }
+        }
+    }
+
+    pub(super) fn serial_ports_ready(&mut self, id: WindowId, pane: PaneId, scan: u64, result: std::io::Result<Vec<(String, String)>>) {
+        if !self.scans.accept((id, pane), scan) { return; }
+        if let Some(s) = self.windows.get_mut(&id) {
+            let ports = result.unwrap_or_else(|e| {
+                tracing::warn!("serial port scan: {e}");
+                s.app.extension_action(aster_core::extensions::Action::Notify(e.to_string()));
+                Vec::new()
+            });
+            s.app.serial_ports_ready(pane, ports);
+        }
+    }
+
+    pub(super) fn session_log_changed(&mut self, id: WindowId, pane: PaneId, serial: u64, active: bool, error: Option<String>) {
+        if let Some(s) = self.windows.get_mut(&id).filter(|s| s.app.terminal(pane).is_some()) {
+            s.app.session_log_status(pane, serial, active, None);
+            if let Some(error) = error {
+                let text = aster_core::i18n::tf("Session log failed: {error}", &[("error", &error)]);
+                s.app.extension_action(aster_core::extensions::Action::Notify(text));
             }
         }
     }

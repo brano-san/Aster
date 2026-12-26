@@ -149,4 +149,101 @@ impl<P: Platform> Handler<P> {
         close_with_placement(self.geometry_window == Some(window.id()), window.is_fullscreen(), self.dock_spec().is_some(),
             || self.remember_placement(window), || window.close());
     }
+
+    pub(super) fn remember_profiles(&mut self, recent: Vec<String>) {
+        for s in self.windows.values_mut() {
+            s.app.set_recent(recent.clone());
+        }
+        self.recent = recent;
+        self.refresh_jump_list();
+    }
+
+    pub(super) fn install_for_user(&self, id: WindowId) {
+        let events = self.store_events.clone();
+        self.desktop.send(move || {
+            if let Err(error) = P::start_user_install() {
+                events.post(StoreEvent::InstallationError(id, error));
+            }
+        });
+    }
+
+    pub(super) fn answer_safe_mode(&mut self, id: WindowId, safe: bool) {
+        if self.extension_startup != crate::crash::ExtensionStartup::AwaitingAnswer { return; }
+        self.extension_startup = self.extension_startup.answer(safe);
+        if safe {
+            crate::SAFE_MODE.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(s) = self.windows.get_mut(&id) { s.app.notify_safe_mode(); }
+        } else if self.config_startup != ConfigStartup::Prompt { self.scan_extensions(&self.config); }
+    }
+
+    pub(super) fn extensions_changed(&mut self, snapshot: Arc<aster_core::extensions::Snapshot>) {
+        crate::crash::active_extensions(&snapshot);
+        for state in self.windows.values_mut() {
+            state.app.set_extensions(snapshot.clone());
+        }
+        self.installed_extensions = snapshot;
+    }
+
+    pub(super) fn deliver_extension_actions(&mut self) {
+        if self.extension_actions.is_empty() { return; }
+        let target = self.request_target().and_then(|id| self.windows.get_mut(&id));
+        let mut target = target.map(|state| &mut state.app);
+        let more = self.extension_actions.drain(|extension, action| {
+            if !self.config.extensions.disabled.iter().any(|id| id == extension) {
+                if let Some(app) = &mut target { app.extension_action(action); }
+            }
+        });
+        if more { self.waker.wake(); }
+    }
+
+    pub(super) fn launcher_changed(&mut self, window: Option<WindowId>, result: std::io::Result<bool>) {
+        match result {
+            Ok(installed) => {
+                self.launcher_installed = Some(installed);
+                for state in self.windows.values_mut() {
+                    state.app.set_launcher_installed(installed);
+                }
+            }
+            Err(e) => {
+                tracing::warn!("applications menu: {e}");
+                if let Some(state) = window.and_then(|id| self.windows.get_mut(&id)) {
+                    state.app.launcher_error(&e.to_string());
+                }
+            }
+        }
+    }
+
+    pub(super) fn start_menu_shortcut_changed(&mut self, window: Option<WindowId>, result: Result<bool, aster_platform::PlatformError>) {
+        match result {
+            Ok(exists) => {
+                self.start_menu_shortcut = exists;
+                for state in self.windows.values_mut() {
+                    state.app.set_start_menu_shortcut(exists);
+                }
+            }
+            Err(error) => {
+                tracing::warn!("Start menu shortcut: {error}");
+                if let Some(state) = window.and_then(|id| self.windows.get_mut(&id)) {
+                    state.app.start_menu_shortcut_error(&error.localized());
+                }
+            }
+        }
+    }
+
+    pub(super) fn default_terminal_changed(&mut self, window: Option<WindowId>, result: Result<aster_core::default_terminal::State, aster_platform::PlatformError>) {
+        match result {
+            Ok(status) => {
+                self.default_terminal = status;
+                for state in self.windows.values_mut() {
+                    state.app.set_default_terminal_state(status);
+                }
+            }
+            Err(error) => {
+                tracing::warn!("default terminal: {error}");
+                if let Some(state) = window.and_then(|id| self.windows.get_mut(&id)) {
+                    state.app.default_terminal_error(&error.localized());
+                }
+            }
+        }
+    }
 }

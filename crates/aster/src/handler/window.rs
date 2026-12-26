@@ -467,4 +467,59 @@ impl<P: Platform> Handler<P> {
             self.sleep_guard = None;
         }
     }
+
+    pub(super) fn toggle_fullscreen(&mut self, window: &Win<P>) {
+        let id = window.id();
+        window.toggle_fullscreen();
+        if let Some(s) = self.windows.get_mut(&id) {
+            s.app.set_fullscreen(window.is_fullscreen());
+        }
+    }
+
+    pub(super) fn snapshot_windows(&mut self, id: WindowId, name: String) {
+        let Some(state) = self.windows.get(&id) else { return };
+        let mut others: Vec<_> = self.windows.iter().filter(|(other, _)| **other != id).collect();
+        others.sort_unstable_by_key(|(id, _)| **id);
+        let (config, snapshot) = state.app.build_window_snapshot(&name, Some(others.into_iter().map(|(_, s)| &s.app).collect()));
+        if let Some(state) = self.windows.get_mut(&id) { state.app.store_snapshot(config, snapshot); }
+    }
+
+    pub(super) fn open_new_window(&mut self, window: &Win<P>, content: WindowContent) {
+        let id = window.id();
+        let request = self.window_content.add(id, content);
+        window.open_window_for(request, WindowOptions { frame: self.config.appearance.window_frame, title: "Aster".into(), placement: None, dark: self.windows.get(&id).is_none_or(|s| s.app.is_dark()), visible: true });
+    }
+
+    pub(super) fn set_window_timer(&mut self, window: &Win<P>, ms: u32) {
+        let id = window.id();
+        if let Some(s) = self.windows.get_mut(&id) {
+            let ms = if s.quake.target().is_some() { ms.min(crate::quake::FRAME_MS) } else { ms };
+            window.set_timer(s.surface.schedule(std::time::Instant::now(), ms));
+        }
+    }
+
+    pub(super) fn set_window_surface(&mut self, window: &Win<P>, backdrop: aster_core::config::Backdrop, blur: f32) {
+        let id = window.id();
+        let got = window.set_surface(backdrop, blur);
+        if let Some(s) = self.windows.get_mut(&id) {
+            s.app.set_surface(got.translucent, got.backdrop);
+        }
+    }
+
+    pub(super) fn ring_bell(&mut self, window: &Win<P>) {
+        let id = window.id();
+        if !P::beep() {
+            if let Some(s) = self.windows.get_mut(&id) {
+                s.app.flash_bell();
+                window.request_redraw();
+            }
+        }
+    }
+
+    pub(super) fn clipboard_failed(&mut self, id: WindowId) {
+        if let Some(state) = self.windows.get_mut(&id) {
+            let text = aster_core::i18n::tf("Failed: {error}", &[("error", aster_core::i18n::t("Copy"))]);
+            state.app.extension_action(aster_core::extensions::Action::Notify(text));
+        }
+    }
 }

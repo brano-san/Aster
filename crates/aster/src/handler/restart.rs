@@ -87,13 +87,30 @@ impl<P: Platform> Handler<P> {
         }
     }
 
-    pub(super) fn restart_layout(windows: &HashMap<WindowId, State<P>>, history: bool) -> crate::restart::Layout {
+    pub(super) fn complete_restart(&mut self, revision: u64, cause: Restart, result: Result<PathBuf, String>) -> bool {
+        if self.restart_revision.current(revision) && !self.admit_restart(cause) { return true; }
+        self.drain_local_spawns();
+        let history = self.config.terminal.remember_closed_tabs;
+        let Some(current) = self.restart_revision.confirm(revision, || Self::restart_layout(&self.windows, history)) else { return false };
+        match result {
+            Ok(exe) if !current || self.resuming_shells() => self.prepare_restart_session(cause, exe),
+            Ok(exe) => {
+                crate::update::schedule_relaunch(exe);
+                self.finish_restart();
+                return true;
+            }
+            Err(error) => self.restart_error(cause, &error),
+        }
+        false
+    }
+
+    fn restart_layout(windows: &HashMap<WindowId, State<P>>, history: bool) -> crate::restart::Layout {
         let mut layout: Vec<_> = windows.iter().map(|(&id, state)| (id, state.app.restart_panes(), crate::restart::checkpoint(&state.app, history))).collect();
         layout.sort_unstable_by_key(|entry| entry.0);
         crate::restart::Layout(layout, history)
     }
 
-    pub(super) fn finish_restart(&mut self) {
+    fn finish_restart(&mut self) {
         self.restart_revision.cancel();
         self.stop_forwarding();
         self.restart_preparing = false;
@@ -171,5 +188,26 @@ impl<P: Platform> Handler<P> {
         let save = crate::restart::FinalSave::capture(self.final_save.as_ref(), || self.collect_session(false, closing));
         self.final_save = Some(save.clone());
         ready.try_send(save).is_ok()
+    }
+
+    pub(super) fn request_update(&mut self, id: WindowId, request: aster_core::update::UpdateRequest) {
+        if let Some((cause, exe)) = self.updates.retry(id, &request) {
+            if let Some(state) = self.windows.get_mut(&id) { state.app.on_update(aster_core::update::UpdateEvent::Installing); }
+            self.prepare_restart_session(cause, exe);
+        } else if !self.updates.submit(id, request) {
+            if let Some(state) = self.windows.get_mut(&id) {
+                state.app.on_update(aster_core::update::UpdateEvent::Failed(aster_core::update::error_off()));
+            }
+        }
+    }
+
+    pub(super) fn checkpoint_saved(&mut self, revision: u64, error: Option<String>) {
+        if let Some(error) = self.checkpoint.as_mut().and_then(|store| store.confirm(revision, error)) {
+            tracing::warn!("session checkpoint: {error}");
+            let text = aster_core::i18n::tf("Cannot write {file}", &[("file", "session.json")]);
+            if let Some(window) = self.request_target().and_then(|id| self.windows.get_mut(&id)) {
+                window.app.extension_action(aster_core::extensions::Action::Notify(text));
+            }
+        }
     }
 }

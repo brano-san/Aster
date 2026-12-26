@@ -197,7 +197,7 @@ impl<P: Platform> Handler<P> {
 
     pub fn report_config_error(&mut self, error: String) { self.writes.read(ConfigStatus::Unreadable(error)); }
 
-    pub(super) fn show_config_status(&mut self, status: ConfigStatus) {
+    fn show_config_status(&mut self, status: ConfigStatus) {
         for state in self.windows.values_mut() {
             state.app.set_config_status(status.clone());
         }
@@ -374,6 +374,147 @@ impl<P: Platform> Handler<P> {
     fn show_sync(&mut self) {
         for state in self.windows.values_mut() {
             state.app.set_sync_view(self.sync_view.clone());
+        }
+    }
+
+    pub(super) fn save_settings(&mut self, window: &Win<P>, text: String) {
+        let id = window.id();
+        self.save_config(text, None);
+        if self.windows.keys().min() == Some(&id) {
+            self.apply_window_prefs(window);
+        }
+    }
+
+    pub(super) fn reveal_config_file(&self) {
+        if let Some(path) = self.config_path.clone() {
+            if let Err(error) = std::thread::Builder::new().name("aster-reveal-config".into()).spawn(move || P::reveal_file(&path)) {
+                tracing::error!("reveal config file: {error}");
+            }
+        }
+    }
+
+    pub(super) fn read_scheme_files(&self, id: WindowId, paths: Vec<String>) {
+        let folder = self.config_path.as_deref().and_then(|p| p.parent()).map(|dir| dir.join("schemes"));
+        let events = self.store_events.clone();
+        let spawned = std::thread::Builder::new().name("aster-schemes".into()).spawn(move || {
+            let files = crate::scheme_files::read(paths, folder.as_deref(), |dir| events.open::<P>(id, &dir.to_string_lossy()));
+            events.post(StoreEvent::SchemeFiles(id, files));
+        });
+        if let Err(error) = spawned {
+            tracing::error!("scheme import: {error}");
+        }
+    }
+
+    pub(super) fn show_default_config(&self, id: WindowId) {
+        if let Some(dir) = self.config_path.as_deref().and_then(|p| p.parent()).map(ToOwned::to_owned) {
+            let events = self.store_events.clone();
+            if !self.secrets.sync_config(move |_| {
+                events.post(StoreEvent::DefaultConfig(id, crate::config_file::write_defaults(&dir)));
+                None
+            }) {
+                self.store_events.post(StoreEvent::DefaultConfig(id, Err(std::io::ErrorKind::WouldBlock.into())));
+            }
+        }
+    }
+
+    pub(super) fn skip_config(&mut self, window: &Win<P>) {
+        let access = self.config_access.clone();
+        self.secrets.sync_config(move |_| {
+            if let Err(e) = with_access(&access, |guard| { guard.skip(); Ok(()) }) { tracing::error!("skip config: {e}"); }
+            None
+        });
+        self.finish_config_start(window, None);
+    }
+
+    pub(super) fn set_sync_token(&self, id: WindowId, url: String, token: String) {
+        self.store_events.request("aster-sync-token", url, move |url| {
+            let result = crate::https_sync::set_token::<P>(&url, token).map_err(|issue| issue.message());
+            StoreEvent::SyncToken(id, url, result)
+        }, |url, error| StoreEvent::SyncToken(id, url, Err(error)));
+    }
+
+    pub(super) fn config_encryption_changed(&mut self, encrypted: bool) {
+        if encrypted != self.config.vault.encrypt_config {
+            let mut config = self.config.clone();
+            config.vault.encrypt_config = encrypted;
+            self.apply_config(config);
+            self.reload_config(true);
+        }
+        for state in self.windows.values_mut() {
+            state.app.set_config_encrypted(encrypted);
+        }
+    }
+
+    pub(super) fn config_opened(&mut self, window: WindowId, request: u64, result: Result<Box<Config>, VaultIssue>) {
+        if let Some(state) = self.windows.get_mut(&window).filter(|state| state.app.config_unlock_waiting(request)) {
+            match result {
+                Ok(config) => self.startup_config = Some((window, config)),
+                Err(issue) => state.app.config_unlock_error(request, issue),
+            }
+        }
+    }
+
+    pub(super) fn config_read(&mut self, revision: u64, stamp: Option<SystemTime>, source: Result<Option<String>, ()>, config: Result<Box<Config>, ConfigStatus>) {
+        if self.writes.read_revision == revision && !self.raw_save_pending {
+            self.config_stamp = stamp;
+            let repaired = self.writes.read(config.as_ref().err().cloned().unwrap_or(ConfigStatus::Valid));
+            self.show_config_status(self.writes.status());
+            if let Ok(config) = config {
+                if !self.writes.pending() && *config != self.config {
+                    self.apply_config(*config);
+                }
+            }
+            for state in self.windows.values_mut() {
+                state.app.set_config_editor_source(source.clone());
+            }
+            if repaired { self.save_config(self.config.to_text(), None); }
+        }
+    }
+
+    pub(super) fn config_saved(&mut self, revision: u64, error: Option<String>, retry: bool) {
+        if self.writes.commit(revision, error) {
+            if retry { self.writes.schedule_retry(std::time::Instant::now()); }
+            if !self.raw_save_pending { self.reload_config(true); }
+            self.show_config_status(self.writes.status());
+        }
+    }
+
+    pub(super) fn raw_config_saved(&mut self, id: WindowId, result: Result<(String, Box<Config>), String>) {
+        self.raw_save_pending = false;
+        let refused = self.writes.finish_raw(result.is_ok());
+        match result {
+            Ok((text, config)) => {
+                let kept = refused.and_then(|base| crate::config_file::keep_refused_edits(&base, &self.config, &config).ok());
+                self.config_stamp = None;
+                self.apply_config(*config);
+                self.show_config_status(self.writes.status());
+                for (&window, state) in &mut self.windows {
+                    if id == window {
+                        state.app.config_editor_saved(text.clone());
+                    } else {
+                        state.app.set_config_editor_source(Ok(Some(text.clone())));
+                    }
+                }
+                if let Some(kept) = kept.filter(|kept| *kept != self.config) { self.save_config(kept.to_text(), None); }
+            }
+            Err(error) => {
+                if let Some(state) = self.windows.get_mut(&id) {
+                    state.app.config_editor_failed(error);
+                }
+                self.reload_config(true);
+            }
+        }
+    }
+
+    pub(super) fn default_config_ready(&mut self, window: WindowId, result: std::io::Result<PathBuf>) {
+        match result {
+            Ok(path) => self.store_events.open::<P>(window, &path.to_string_lossy()),
+            Err(e) => {
+                tracing::error!("defaults.toml: {e}");
+                if let Some(s) = self.windows.get_mut(&window) {
+                    s.app.settings_file_error(&aster_core::i18n::io_error(&e));
+                }
+            }
         }
     }
 }
