@@ -21,7 +21,7 @@ enum State {
     DcsEscape,
 }
 
-pub(crate) enum Sequence<'a> { Osc(&'a [u8]), Repeat(usize), Rows(usize), Modes, SchemeQuery, Version, Capabilities(&'a [u8]) }
+pub(crate) enum Sequence<'a> { Osc(&'a [u8]), Repeat(usize), Rows(usize), Reset, Modes, SchemeQuery, Version, Capabilities(&'a [u8]) }
 
 const MAX: usize = 4096;
 pub(crate) const WORK_BATCH: usize = 64 * 1024;
@@ -45,12 +45,13 @@ impl Sequence<'_> {
             Self::Repeat(count) if clusters => count,
             Self::Repeat(count) => count.min(crate::command_handler::repeat_limit(size.cols, size.rows)),
             Self::Rows(rows) => (rows.min(size.rows) * size.cols).div_ceil(CELLS_PER_REPEAT),
+            Self::Reset => Self::Rows(usize::MAX).work(size, clusters),
             _ => 0,
         }
     }
 
     pub(crate) fn held_work(&self, size: crate::Size, clusters: bool) -> usize {
-        if matches!(self, Self::Modes) { WORK_BATCH } else { self.work(size, clusters) }
+        if matches!(self, Self::Modes | Self::Reset) { WORK_BATCH } else { self.work(size, clusters) }
     }
 }
 
@@ -152,7 +153,8 @@ impl Sniffer {
                     State::Osc
                 }
                 (State::Escape | State::Align | State::Mode { .. }, 0x1b) => State::Escape,
-                (State::Escape | State::OscEscape | State::DcsEscape, b'c') | (State::Align, b'8') => { found(index + 1, Sequence::Rows(usize::MAX)); State::Ground }
+                (State::Escape | State::OscEscape | State::DcsEscape, b'c') => { found(index + 1, Sequence::Reset); State::Ground }
+                (State::Align, b'8') => { found(index + 1, Sequence::Rows(usize::MAX)); State::Ground }
                 (State::Escape | State::OscEscape | State::DcsEscape, b'D' | b'E' | b'M') => { found(index + 1, Sequence::Rows(1)); State::Ground }
                 (State::SchemeQuery(0) | State::Repeat { .. }, b'J' | b'S' | b'T' | b'L' | b'M' | b'K' | b'X' | b'@' | b'P') => {
                     let count = if let State::Repeat { count, .. } = self.state { count } else { 0 };
@@ -176,10 +178,10 @@ impl Sniffer {
                 (State::SchemeQuery(1), b'0'..=b'8') => State::Mode { number: u16::from(b - b'0'), clears: false },
                 (State::SchemeQuery(1..), b';') => State::Mode { number: 0, clears: false },
                 (State::Mode { number, clears }, b'0'..=b'9') => State::Mode { number: number.saturating_mul(10).saturating_add(u16::from(b - b'0')), clears },
-                (State::Mode { number, clears }, b';' | b'h' | b'l') => {
+                (State::Mode { number, clears }, b';' | b':' | b'h' | b'l') => {
                     let clears = clears || matches!(number, 3 | 47 | 1047 | 1049);
-                    if b == b';' { State::Mode { number: 0, clears } } else {
-                        if clears { found(index + 1, Sequence::Rows(usize::MAX)); }
+                    if matches!(b, b';' | b':') { State::Mode { number: 0, clears } } else {
+                        if clears { found(index + 1, if b == b'l' { Sequence::Reset } else { Sequence::Rows(usize::MAX) }); }
                         State::Ground
                     }
                 }

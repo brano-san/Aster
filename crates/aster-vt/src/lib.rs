@@ -720,7 +720,7 @@ impl Terminal {
         self.sniffer.scan(bytes, |end, sequence| {
             let payload = match sequence {
                 osc::Sequence::Osc(payload) => payload,
-                osc::Sequence::Rows(_) | osc::Sequence::Modes => {
+                osc::Sequence::Rows(_) | osc::Sequence::Reset | osc::Sequence::Modes => {
                     advance(parser, &mut handler, &bytes[consumed..end], sequence.held_work(size, false));
                     consumed = end;
                     return;
@@ -789,7 +789,7 @@ impl Terminal {
             if let Some(state) = osc::progress(payload) {
                 advance(parser, &mut handler, &bytes[consumed..end], 0);
                 consumed = end;
-                handler.progress.explicit(state, std::time::Instant::now(), parser.sync_timeout().sync_timeout().is_some());
+                handler.progress.explicit(state, std::time::Instant::now());
                 self.progress_working = state.is_some_and(|p| p.state == ProgressState::Indeterminate);
             }
             if !private {

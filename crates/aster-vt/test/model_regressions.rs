@@ -117,6 +117,16 @@ fn an_image_upload_survives_the_publication_of_held_text() {
 
 #[test]
 fn an_upload_left_by_a_full_screen_program_ends_with_it() {
+    for clear in ["\x1b[?1049l", "\x1b[?2027;1049l", "\x1bc"] { for order in ["CE", "EC", "C"] { for whole in [false, true] {
+        let mut t = plain(20, 6, 100);
+        t.feed(b"\x1b[?1049h");
+        let mut parts = vec!["\x1b[?2026h", "\x1b_Ga=T,f=24,s=1,v=1,i=4,c=2,r=2,m=1;AQ\x1b\\"];
+        parts.extend(order.chars().map(|c| if c == 'C' { clear } else { "\x1b[?2026l" }));
+        if whole { t.feed(parts.concat().as_bytes()); } else { for part in parts { t.feed(part.as_bytes()); } }
+        t.finish_sync();
+        t.feed(b"\x1b_Ga=T,f=24,s=1,v=1,i=5,c=2,r=2;AQID\x1b\\");
+        assert_eq!(t.visible_images().count(), 1, "{clear:?} {order} {whole}");
+    } } }
     for clear in ["\x1b[?1049l", "\x1bc"] { for held in [false, true] {
         let mut t = plain(20, 6, 100);
         t.feed(b"\x1b[?1049h");

@@ -115,12 +115,11 @@ pub(crate) struct Graphics {
     layout: std::sync::Mutex<Option<ImageLayout>>,
     sources: VecDeque<Source>,
     pub(crate) partial: Option<(HashMap<String,String>, Vec<u8>)>,
-    pub(crate) begun_after_held_text: bool,
     pub(crate) cap: usize,
 }
 
 impl Default for Graphics {
-    fn default() -> Self { Self { generation: NEXT_TEXTURE.fetch_add(1,Ordering::Relaxed), decoder: Default::default(), layout: Default::default(), screens: Default::default(), sources: VecDeque::new(), partial: None, begun_after_held_text: false, cap: 320*MIB } }
+    fn default() -> Self { Self { generation: NEXT_TEXTURE.fetch_add(1,Ordering::Relaxed), decoder: Default::default(), layout: Default::default(), screens: Default::default(), sources: VecDeque::new(), partial: None, cap: 320*MIB } }
 }
 
 impl Graphics {
@@ -155,11 +154,7 @@ impl Graphics {
         self.invalidate_decode();
         self.screens = Default::default();
         self.sources.clear();
-        self.drop_earlier_upload();
-    }
-
-    pub(crate) fn drop_earlier_upload(&mut self) {
-        if !self.begun_after_held_text { self.partial = None; }
+        self.partial = None;
     }
 
     pub(crate) fn clear(&mut self, alt: bool) { self.screens[usize::from(alt)] = Screen::default(); self.prune(); }
@@ -748,11 +743,8 @@ impl Terminal {
                 };
                 let Some(mut f) = fields(header,',') else { self.graphics.partial = None; return };
                 let more = n(&f,"m") == 1;
-                let earlier = self.graphics.partial.take();
-                let held = if earlier.is_some() { self.graphics.begun_after_held_text } else { self.sync_deadline().is_some() };
-                if let Some((original,_)) = earlier { f = original; }
+                if let Some((original,_)) = self.graphics.partial.take() { f = original; }
                 if more {
-                    self.graphics.begun_after_held_text = held;
                     data.drain(..start);
                     self.graphics.partial = Some((f,data));
                     return;

@@ -25,7 +25,7 @@ fn expiry_explicit_reports_prompt_and_alternate_screen_control_progress() {
     t.feed(b"\x1b]9;4;1;70\x07\r30%");
     assert_eq!(t.progress().unwrap().percent, 70);
     assert_eq!(t.progress_deadline(), None);
-    t.progress.explicit(t.progress(), Instant::now() - Duration::from_secs(16), false);
+    t.progress.explicit(t.progress(), Instant::now() - Duration::from_secs(16));
     t.feed(b"\r40%");
     assert_eq!(t.progress().unwrap().percent, 40);
     t.feed(b" 50%\x1b]133;A\x07\x1b[?1049h60%\x1b[?1049l");
@@ -81,7 +81,19 @@ fn a_held_full_reset_keeps_progress_reported_after_it() {
     };
     assert_eq!(percent(&[b"\x1b[?2026h\x1bc", b"\x1b]9;4;1;70\x07", b"\x1b[?2026l"]), Some(70));
     assert_eq!(percent(&[b"\x1b[?2026h\x1bc\x1b]9;4;1;70\x07\x1b[?2026l"]), Some(70));
+    assert_eq!(percent(&[b"\x1b[?2026h\x1b]9;4;1;70\x07\x1bc\x1b[?2026l"]), None);
+    assert_eq!(percent(&[b"\x1b[?2026h", b"\x1b]9;4;1;70\x07", b"\x1bc", b"\x1b[?2026l"]), None);
+    assert_eq!(percent(&[b"\x1b[?2026h\x1b", b"c\x1b]9;4;1;70\x07\x1b[?2026l"]), Some(70));
     assert_eq!(percent(&[b"\x1b]9;4;1;70\x07\x1b[?2026h\x1bc\x1b[?2026l"]), None);
     assert_eq!(percent(&[b"\x1b[?2026h\x1bc\x1b]9;4;1;70\x07\x1b[?2026l\x1bc"]), None);
     assert_eq!(percent(&[b"\x1b[?2026h\x1b]9;4;1;70\x07", b"\x1b[?2026l", b"\x1bc"]), None);
+}
+
+#[test]
+fn a_progress_report_leaves_an_ordinary_frame_held() {
+    let mut t = Terminal::new(Size::new(20, 3), Options::default(), Arc::new(|_| {}));
+    t.feed(b"\x1b[?2026h\x1b[2J\x1b[Hframe\x1b]9;4;1;70\x07 rest\x1b[?1049h");
+    assert_eq!((t.progress().map(|p| p.percent), t.screen_text().as_str()), (Some(70), ""));
+    t.feed(b"\x1b[?2026l");
+    assert_eq!(t.progress().map(|p| p.percent), Some(70));
 }

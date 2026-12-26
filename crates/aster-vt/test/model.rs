@@ -9,7 +9,7 @@ use std::time::Instant;
 enum Op { Out(Vec<u8>), Resize(Size), Scroll(i32), ClearDisplay(bool), ClearHistory, Limit(usize) }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Kind { Plain, Marks, Images, Hostile }
+enum Kind { Plain, Marks, Images, Hostile, Uploads }
 
 #[derive(Clone, Debug)]
 struct Case { size: Size, scrollback: usize, archive: bool, ops: Vec<Op>, seed: u64 }
@@ -44,9 +44,11 @@ fn piece(random: &mut Random, size: Size, kind: Kind) -> Vec<u8> {
     let simple = ["\x1b7", "\x1b8", "\x1bM", "\x1bD", "\x1bE", "\x1b#8", "\x1b[41m", "\x1b[m", "\x1b[1m", "\x1b[c", "\x1b[6n", "\x1b[>q", "\x1b[?2027$p", "\x1b[18t", "\x07", "\x1b[>1u", "\x1b[<u", "\x1b[?u", "\x1bH", "\x1b[3g"];
     let osc = ["\x1b]2;title\x07", "\x1b]0;two\x1b\\", "\x1b]7;file://h/tmp/a\x07", "\x1b]9;4;1;50\x07", "\x1b]9;4;3\x1b\\", "\x1b]777;aster-status;waiting;x\x07", "\x1b]8;;http://x/\x07l\x1b]8;;\x07", "\x1b]1337;SetUserVar=a=YWI=\x07", "\x1b]9;hello\x07", "\x1b]10;?\x07", "\x1b]4;1;rgb:11/22/33\x07", "\x1b]52;c;YWI=\x07", "\x1bP+q524742\x1b\\", "\x1b]99;i=1;hi\x1b\\"];
     let images = ["\x1bPq#0;2;0;0;0#0~\x1b\\", "\x1bPq#0;2;0;0;0#0~~~~~~~~~~~~-~-~-~\x1b\\", "\x1b_Ga=T,f=24,s=1,v=1,i=1;AQID\x1b\\", "\x1b_Ga=T,f=24,s=1,v=1,i=2,c=3,r=4,C=1;AQID\x1b\\", "\x1b_Ga=t,f=24,s=1,v=1,i=3;AQID\x1b\\", "\x1b_Ga=p,i=3,p=1,c=2,r=2\x1b\\", "\x1b_Ga=p,i=3,p=2,r=3,C=1\x1b\\", "\x1b_Ga=d\x1b\\", "\x1b_Ga=d,d=I,i=1\x1b\\", "\x1b_Ga=d,d=c\x1b\\", "\x1b_Ga=q,f=24,s=1,v=1,i=9;AQID\x1b\\", "\x1b_Ga=T,f=24,s=1,v=1,i=4,m=1;AQ\x1b\\", "\x1b_Gm=0;ID\x1b\\", "\x1b[?1;1S", "\x1b[?2;1S", "\x1b]1337;File=inline=1:iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==\x07"];
+    let uploads = ["\x1b_Ga=T,f=24,s=1,v=1,i=4,m=1;AQ\x1b\\", "\x1b_Ga=T,f=24,s=1,v=1,i=4,m=1;AQ\x1b\\", "\x1b_Gm=0;ID\x1b\\", "\x1b_Ga=T,f=24,s=1,v=1,i=5;AQID\x1b\\", "\x1b]9;4;1;50\x07", "\x1b]9;4;0\x07", "\x1bc", "\x1b[?1049h", "\x1b[?1049l", "\x1b[?2027;1049l", "\x1b]133;A\x07"];
     let broken = ["\x1b", "\x1b[", "\x1b]", "\x1bP", "\x1b_", "\x1b_G", "\x1b]133;", "\x1b]2;abc", "\x18", "\x1a", "\x1b\\", "\x1b[?", "\x1b[?2026", "\x1bPq", "\x1b]1337;File=", "\x1b[1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1H", "\x1b[99999999999999999999A", "\x1b[65535B", "\x1b[65535P", "\x1b[65535@", "\x1b[65535S", "\x1b[65535T", "\x1b[65535L", "\x1b[65535M", "\x1b[65535I", "\x1b[65535Z", "\x1b[65535X", "\x1b[65535;65535H", "\x1b[0;0H", "\x1b[0;0r", "\x1b[5;2r", "\x1b^pm\x1b\\", "\x1bXsos\x1b\\", "\x7f", "\0"];
     let [row, col, count] = [size.rows, size.cols, 5].map(|limit| 1 + random.below(limit));
     let text: String = match random.below(80) {
+        20..=35 if kind == Kind::Uploads => (*random.pick(&uploads)).into(),
         0..=35 => (0..1 + random.below(4)).map(|_| *random.pick(&words)).collect(),
         36..=38 => random.pick(&words).repeat(1 + random.below(size.cols * 2)),
         39..=42 => format!("\x1b[{row};{col}H"),
@@ -56,7 +58,7 @@ fn piece(random: &mut Random, size: Size, kind: Kind) -> Vec<u8> {
         57..=59 => (*random.pick(&modes)).into(),
         60 => (*random.pick(&osc)).into(),
         61 if random.below(8) == 0 => (*random.pick(&["\x1bc", "\x1b[3J", "\x1b[?3h"])).into(),
-        62..=70 => match kind { Kind::Marks => *random.pick(&marks), Kind::Images => *random.pick(&images), Kind::Hostile => *random.pick(&broken), Kind::Plain => *random.pick(&words) }.into(),
+        62..=70 => match kind { Kind::Marks => *random.pick(&marks), Kind::Images => *random.pick(&images), Kind::Hostile => *random.pick(&broken), Kind::Uploads => *random.pick(&uploads), Kind::Plain => *random.pick(&words) }.into(),
         71..=74 if kind == Kind::Hostile => return (0..1 + random.below(3)).map(|_| match random.below(4) { 0 => 0x1b, 1 => random.below(256) as u8, 2 => 0x80 + random.below(0x40) as u8, _ => *random.pick(b"[]P_;?0123\\\x07mhl") }).collect(),
         71 => (*random.pick(&marks)).into(),
         72 => (*random.pick(&images)).into(),
@@ -290,37 +292,44 @@ fn unfinished(bytes: &[u8]) -> bool {
 }
 
 fn synchronized(case: &Case) -> Result<(), String> {
-    if case.ops.iter().any(|op| matches!(op, Op::Out(b) if unfinished(b) || b.windows(3).any(|w| w == b"m=1"))) { return Ok(()); }
+    if case.ops.iter().any(|op| matches!(op, Op::Out(b) if unfinished(b))) { return Ok(()); }
     let at = Instant::now();
     let mut random = Random::new(case.seed);
     let (mut plain, plain_events) = terminal(case);
     let (mut held, held_events) = terminal(case);
+    let (mut split, split_events) = terminal(case);
     let (shared, shared_events) = terminal(case);
     let shared = FairMutex::new(shared);
     let mut open = false;
-    let put = |t: &mut Terminal, bytes: &[u8]| {
+    let mut step = Random::new(case.seed + 1);
+    let mut put = |t: &mut Terminal, split: &mut Terminal, bytes: &[u8]| {
         whole(t, bytes, at);
         graphics::tests::feed_frozen(&shared, bytes, at);
+        let mut rest = bytes;
+        while !rest.is_empty() { let n = (1 + step.below(9)).min(rest.len()); whole(split, &rest[..n], at); rest = &rest[n..]; }
     };
     for (index, op) in case.ops.iter().enumerate() {
         let toggle = random.below(4) == 0;
         if let Op::Out(bytes) = op {
-            if toggle { put(&mut held, if open { b"\x1b[?2026l" } else { b"\x1b[?2026h" }); open = !open; }
+            if toggle { put(&mut held, &mut split, if open { b"\x1b[?2026l" } else { b"\x1b[?2026h" }); open = !open; }
             whole(&mut plain, bytes, at);
-            put(&mut held, bytes);
+            put(&mut held, &mut split, bytes);
         } else {
-            if open { put(&mut held, b"\x1b[?2026l"); open = false; }
+            if open { put(&mut held, &mut split, b"\x1b[?2026l"); open = false; }
             apply(&mut plain, op, |_, _| {});
             apply(&mut held, op, |_, _| {});
+            apply(&mut split, op, |_, _| {});
             apply(&mut shared.lock(), op, |_, _| {});
         }
-        if open && index + 1 == case.ops.len() { put(&mut held, b"\x1b[?2026l"); open = false; }
+        if open && index + 1 == case.ops.len() { put(&mut held, &mut split, b"\x1b[?2026l"); open = false; }
         if !open {
             let expected = state(&plain, false);
             difference("held differs", &expected, &state(&held, false)).map_err(|e| format!("{e}  after op {index}"))?;
+            difference("split held differs", &expected, &state(&split, false)).map_err(|e| format!("{e}  after op {index}"))?;
             difference("shared held differs", &expected, &state(&shared.lock(), false)).map_err(|e| format!("{e}  after op {index}"))?;
             let sorted = |events: &Events| { let mut list = events.lock().unwrap().clone(); list.sort_by_key(|e| e.starts_with("write \"\\u{1b}P") || e.starts_with("Notify") || e.starts_with("ProgramWaiting") || e.starts_with("Close")); list };
             difference("held events", &sorted(&plain_events), &sorted(&held_events))?;
+            difference("split held events", &sorted(&plain_events), &sorted(&split_events))?;
             difference("shared held events", &sorted(&plain_events), &sorted(&shared_events))?;
         }
     }
@@ -328,7 +337,7 @@ fn synchronized(case: &Case) -> Result<(), String> {
 }
 
 #[test]
-fn synchronized_updates_agree() { explore("sync", &[Kind::Plain, Kind::Marks, Kind::Images], true, synchronized); }
+fn synchronized_updates_agree() { explore("sync", &[Kind::Plain, Kind::Marks, Kind::Images, Kind::Uploads, Kind::Uploads], true, synchronized); }
 
 fn protected(case: &Case) -> Result<(), String> {
     let at = Instant::now();

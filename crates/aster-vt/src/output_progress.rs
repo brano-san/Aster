@@ -8,7 +8,6 @@ pub(crate) struct OutputProgress {
     value: Option<Progress>,
     expires: Option<Instant>,
     explicit_until: Option<Instant>,
-    after_held_text: bool,
     suffix: bool,
     detected_at: Option<crate::Point>,
 }
@@ -38,17 +37,10 @@ impl OutputProgress {
         }
     }
 
-    pub fn explicit(&mut self, value: Option<Progress>, now: Instant, text_held: bool) {
+    pub fn explicit(&mut self, value: Option<Progress>, now: Instant) {
         self.clear_detected();
         self.value = value;
         self.explicit_until = Some(now + Duration::from_secs(15));
-        self.after_held_text = text_held;
-    }
-
-    pub fn held_text_ended(&mut self) { self.after_held_text = false; }
-
-    pub fn full_reset(&mut self) {
-        if !self.after_held_text { *self = Self::default(); }
     }
 
     pub fn boundary(&mut self) { self.suffix = false; }
