@@ -533,6 +533,7 @@ impl Handler for HandlerWithMarks<'_> {
             if let Some(search) = &mut self.search { search.reset_index(); }
             self.clusters.last = None;
             self.graphics.clear(true);
+            self.graphics.partial = None;
             *self.rewind = Default::default();
             if let Some(monitor) = &mut self.matched { monitor.screen_changed(); }
             self.marks.leave_alt(self.term);

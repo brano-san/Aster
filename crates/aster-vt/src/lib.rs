@@ -367,6 +367,7 @@ impl Terminal {
         fresh.graphics = std::mem::take(&mut self.graphics);
         fresh.graphics.invalidate_decode();
         fresh.graphics.clear(true);
+        fresh.graphics.partial = None;
         fresh.graphics.retain_history(fresh.history());
         fresh.marks = self.marks.new_session();
         fresh.recording = self.recording.take();

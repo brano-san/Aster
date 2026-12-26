@@ -72,6 +72,22 @@ fn command_search_ends_on_a_split_wide_character() {
 }
 
 #[test]
+fn chunked_image_survives_a_timed_publication_after_a_screen_clear() {
+    let mut counts = Vec::new();
+    for (held, clear) in [(false, true), (true, false), (true, true)] {
+        let mut t = plain(20, 6, 100);
+        if held { t.feed(b"\x1b[?2026h"); }
+        if clear { t.feed(b"\x1b[2J\x1b[H"); }
+        t.feed(b"\x1b_Ga=T,f=24,s=1,v=1,i=4,c=2,r=2,m=1;AQ\x1b\\");
+        if held { t.finish_sync(); }
+        t.feed(b"\x1b_Gm=0;ID\x1b\\");
+        if held { t.feed(b"\x1b[?2026l"); }
+        counts.push(t.visible_images().count());
+    }
+    assert_eq!(counts, [1, 1, 1]);
+}
+
+#[test]
 fn hostile_input_stays_bounded() {
     let mut t = plain(80, 24, 1000);
     let block = vec![b'A'; 1 << 20];
