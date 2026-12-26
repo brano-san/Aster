@@ -214,7 +214,7 @@ impl Graphics {
     pub(crate) fn anchor_resize(&self, marks: &mut crate::command_marks::Marks, history: usize) -> Vec<i32> {
         self.screens[0].placements.iter().enumerate().map(|(index, p)| {
             let row = p.row.max(-(history as i32));
-            marks.anchor_match((1 << 63) | index as u64,row);
+            marks.anchor_match(crate::command_marks::IMAGE_MATCHES | index as u64,row);
             row - p.row
         }).collect()
     }
@@ -222,7 +222,7 @@ impl Graphics {
     pub(crate) fn finish_resize(&mut self, marks: &mut crate::command_marks::Marks, rows: usize, hidden: &[i32]) {
         let mut index = 0u64;
         self.screens[0].edit().retain_mut(|p| {
-            let id = (1 << 63) | index;
+            let id = crate::command_marks::IMAGE_MATCHES | index;
             let above = hidden[index as usize];
             index += 1;
             let row = marks.match_row(id);

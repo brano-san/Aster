@@ -28,6 +28,7 @@ const CAPTURE_CHARS: usize = 16384;
 const COMMAND_BYTES: usize = 16 * 1024 * 1024;
 const PREVIEW_CHARS: usize = 120;
 const PREVIEW_ROWS: i32 = 8;
+pub(crate) const IMAGE_MATCHES: u64 = 1 << 63;
 
 pub(crate) enum CommandEvent {
     Started,
@@ -608,6 +609,10 @@ impl Marks {
             }
         }
         self.remap(i64::MIN..i64::MAX, |p| anchors.get(&p).copied());
+        if let Some(cursor) = cursor.and_then(|cursor| anchors.get(&cursor)) {
+            let last = anchors.values().map(|p| p.row).max().unwrap_or(self.base);
+            self.return_cursor_row(term.grid_mut(), *cursor, last);
+        }
         self.limit_commands(term.history_size(), term.screen_lines());
         if let Some((start, end)) = selection.and_then(|[start, end]| {
             let start = *anchors.get(&start)?;
@@ -618,6 +623,22 @@ impl Marks {
             selection.update(end, Side::Right);
             term.selection = Some(selection);
         }
+    }
+
+    fn return_cursor_row(&mut self, grid: &mut Grid<Cell>, cursor: Position, last: i64) {
+        let hidden = self.base - cursor.row;
+        let (rows, columns) = (grid.screen_lines(), grid.columns());
+        if hidden <= 0 || hidden >= rows as i64 || self.matches.range(IMAGE_MATCHES..).any(|(_, p)| p.row >= self.base) { return; }
+        let hidden = hidden as usize;
+        let empty = rows - hidden;
+        if last >= self.base + empty as i64 || (empty..rows).any(|line| grid[Line(line as i32)].line_length().0 != 0) { return; }
+        grid.cursor.point.line = Line(0);
+        grid.resize(false, empty, columns);
+        grid.resize(false, rows, columns);
+        grid.cursor.input_needs_wrap = cursor.column == columns;
+        grid.cursor.point = Point::new(Line(0), Column(cursor.column.min(columns - 1)));
+        self.base -= hidden as i64;
+        self.pem.retain(|&row, _| row <= self.base);
     }
 
     fn bounds(&self, term: &Term<Listener>, range: &Range<Position>) -> Option<(Point, Point)> {

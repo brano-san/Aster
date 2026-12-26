@@ -235,6 +235,26 @@ fn an_inserted_character_keeps_every_other_character_of_the_row_whole() {
 }
 
 #[test]
+fn the_row_of_the_cursor_returns_from_the_history_when_rows_below_are_empty() {
+    let text: String = "$ ".chars().chain('!'..='f').collect();
+    assert_eq!(text.len(), 72);
+    for (from, to, below, line) in [(80, 60, 0, 0), (80, 30, 0, 0), (80, 60, 22, 0), (80, 20, 21, -3), (80, 60, 23, -1)] {
+        let mut t = plain(from, 24, 100);
+        let rows: String = (0..below).map(|i| format!("\r\nrow {i}")).collect();
+        t.feed(format!("\x1b]133;A\x07{text}{rows}\x1b[1;6H").as_bytes());
+        t.resize(Size::new(to, 24));
+        assert_eq!(t.history() as i32, -line, "{to} {below}");
+        command_marks::tests::consistent(&mut t);
+        let whole: String = t.buffer_text().lines().next().unwrap().into();
+        assert_eq!(whole.trim_end(), text, "{to} {below}");
+        if line == 0 {
+            t.feed(b"Z");
+            assert_eq!(t.screen_text().replace('\n', "")[..72], format!("{}Z{}", &text[..5], &text[6..]), "{to} {below}");
+        }
+    }
+}
+
+#[test]
 fn a_program_writes_into_the_same_cell_after_the_width_changes() {
     let mut bad = Vec::new();
     for (text, step, from, to, expected) in [("abcd@xxxxx", "\x1b[A\x1b[5G", 5, 4, "abcdZxxxxx"), ("babbcaaccabcbacbcb@xxx", "\x1b[A\x1b[9G", 10, 3, "acbcbZxxx"), ("abcdef", "", 5, 9, "abcdefZ"), ("abcdefgh", "\x1b[2G", 4, 10, "abcdeZgh")] {
