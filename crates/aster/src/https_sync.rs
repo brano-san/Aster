@@ -170,6 +170,7 @@ fn pass(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machine: 
     let stored = delivered.or(state.flatten());
     let base = stored.as_ref().filter(|base| base.target == target(prefs));
     let known = stored.as_ref().filter(|base| base.place == place).map(|base| &base.known);
+    let record = stored.as_ref().filter(|_| base.is_some() || known.is_some());
     let accepted = matches!(operation, Operation::Download(_));
     let remember = |text: &str, sections: &sync::Sections| sync::remember(text, &prefs.parts, sections, known, accepted).map_err(Issue::Snapshot);
     let origin = crate::sync::new_origin();
@@ -187,18 +188,28 @@ fn pass(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machine: 
         Operation::Automatic => remote.as_ref().map_or(sync::Direction::Upload, |doc| automatic(doc, base, known.is_some(), local_changed, &plan)),
         _ => return Err(Issue::Changed),
     };
-    let waiting = operation == Operation::Automatic && remote.is_some() && direction == sync::Direction::Upload && plan.waiting();
-    let mut refused = waiting && tag.is_some() && base.is_some_and(|base| base.tag == tag && crate::sync::withheld(base.refused, base.saved, now));
-    let direction = if refused || waiting && tag.is_none() { sync::Direction::Nothing } else { direction };
+    let writes = matches!(direction, sync::Direction::Upload | sync::Direction::Conflict);
+    let waits = operation == Operation::Automatic && writes && !plan.edited(base.is_some() && local_changed) && (remote.is_some() || record.is_some());
+    let withheld = waits && base.is_some_and(|base| (remote.is_none() || base.tag == tag) && crate::sync::withheld(base.refused, base.saved, now));
+    let untagged = waits && direction == sync::Direction::Upload && remote.is_some() && tag.is_none();
+    let mut refused = withheld;
+    if let Some(doc) = remote.as_ref().filter(|_| waits && !withheld && direction == sync::Direction::Conflict) {
+        let probe = request("PUT", vec![("If-None-Match".into(), "*".into()), ("Content-Type".into(), "application/toml; charset=utf-8".into())], doc.text.as_bytes())?;
+        refused = crate::sync::declined(&if probe.0 == 412 { Ok(()) } else { Err(Issue::Http(probe.0)) });
+    }
+    let mut offered = refused && direction == sync::Direction::Upload;
     let mut unpublished = false;
     let (merged, sections) = match direction {
+        _ if withheld && !received && !local_changed && (remote.is_none() || base.is_some_and(|base| base.place == place && base.sections.as_ref() == Some(&plan.undisputed.1))) =>
+            return Ok((Report { synced: base.and_then(|base| base.saved), ..Default::default() }, false)),
+        _ if refused => plan.undisputed,
         sync::Direction::Conflict => return Err(Issue::HttpConflict(tag)),
         sync::Direction::Download => {
             if remote.is_none() { return Err(Issue::Missing); }
             unpublished = plan.unpublished && prefs.automatic;
             (plan.taken, plan.agreed)
         }
-        sync::Direction::Upload => {
+        sync::Direction::Upload if !untagged => {
             if remote.is_some() && tag.is_none() { return Err(Issue::StrongTag); }
             let expected = match &operation {
                 Operation::KeepLocal(value) => value.as_deref(),
@@ -211,26 +222,30 @@ fn pass(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machine: 
             let known = remember(&local, &sections)?;
             save(&sent_path, &Sent { text: digest(&snapshot), local: mark(&local, Some(&sections))?, target: target(prefs), sections: Some(sections), place: place.clone(), known })?;
             let written = write(&request, &snapshot, expected);
-            refused = waiting && crate::sync::declined(&written);
-            if refused { (plan.kept, plan.agreed) } else {
+            refused = waits && crate::sync::declined(&written);
+            offered = refused;
+            if refused { plan.undisputed } else {
                 tag = written?;
                 (plan.kept, plan.announced)
             }
         }
-        sync::Direction::Nothing if !received && !local_changed && base.is_some_and(|base| base.tag == tag && base.place == place && base.sections.as_ref() == Some(&plan.agreed)) =>
+        _ if !received && !local_changed && base.is_some_and(|base| base.tag == tag && base.place == place && base.sections.as_ref() == Some(&plan.agreed)) =>
             return Ok((Report { synced: base.and_then(|base| base.saved), ..Default::default() }, false)),
-        sync::Direction::Nothing => (plan.kept, plan.agreed),
+        _ => (plan.kept, plan.agreed),
     };
     check()?;
     crate::config_file::with_access(access, |guard| guard.save_sync(path, &local, &merged))?;
-    let known = remember(&merged, &sections)?;
-    let state = Baseline { tag, local: mark(&merged, Some(&sections))?, target: target(prefs), saved: Some(now), sections: Some(sections), place, known, refused };
+    let state = if let Some(record) = record.filter(|_| refused && remote.is_none()) {
+        let sections = if base.is_some() { record.sections.clone() } else { Some(Default::default()) };
+        let known = remember(&merged, sections.as_ref().unwrap_or(&Default::default()))?;
+        Baseline { tag: record.tag.clone(), local: mark(&merged, sections.as_ref())?, target: target(prefs), saved: Some(now), sections, place, known, refused }
+    } else {
+        let known = remember(&merged, &sections)?;
+        Baseline { tag, local: mark(&merged, Some(&sections))?, target: target(prefs), saved: Some(now), sections: Some(sections), place, known, refused }
+    };
     check()?;
     save(&state_path, &state)?;
-    match std::fs::remove_file(&sent_path) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
-        _ => {}
-    }
+    if !offered { crate::sync::forget(&sent_path)?; }
     let applied = direction == sync::Direction::Download || merged != local;
     Ok((Report { saved: Some(now), synced: Some(now), applied, ..Default::default() }, unpublished))
 }

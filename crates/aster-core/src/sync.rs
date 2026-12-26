@@ -529,6 +529,7 @@ pub struct Plan {
     pub taken: String,
     pub agreed: Sections,
     pub announced: Sections,
+    pub undisputed: (String, Sections),
     pub unpublished: bool,
     pub unmet: bool,
     adopted: Vec<&'static str>,
@@ -536,7 +537,8 @@ pub struct Plan {
     clash: bool,
     mine: bool,
     theirs: bool,
-    fresh: bool,
+    edited: bool,
+    unrecorded: bool,
     unselected: Unselected,
 }
 
@@ -545,17 +547,19 @@ impl Plan {
         let local = read_local(local_toml)?;
         let remote = remote.map(|remote| read_snapshot(remote.text).map(|(header, values)| (header.origins(remote.id), header, values, remote.id))).transpose()?;
         let mut plan = Self {
-            kept: String::new(), taken: String::new(), agreed: Sections::new(), announced: Sections::new(), unpublished: false, unmet: false, adopted: Vec::new(),
-            differs: false, clash: false, mine: false, theirs: false, fresh: false,
+            kept: String::new(), taken: String::new(), agreed: Sections::new(), announced: Sections::new(), undisputed: Default::default(), unpublished: false, unmet: false, adopted: Vec::new(),
+            differs: false, clash: false, mine: false, theirs: false, edited: false, unrecorded: false,
             unselected: Unselected::new(remote.as_ref().map(|(origins, header, values, _)| (header, values, origins)), parts),
         };
         let keys = || parts.iter().flat_map(|part| part.keys()).copied();
         let mine = shared_values(&local, keys())?;
         let theirs = remote.as_ref().map(|(_, _, values, _)| shared_values(values, keys())).transpose()?.unwrap_or_default();
+        let (mut disputed, mut foreign) = (Vec::new(), false);
         for key in keys() {
             let (own, other) = (mine.get(key), theirs.get(key));
             let entry = known.and_then(|known| known.get(key));
-            let fresh = own.is_some() && entry.is_some_and(|(_, agreed)| *agreed != digest(own));
+            let edited = entry.is_some_and(|(_, agreed)| *agreed != digest(own));
+            let unrecorded = entry.is_none() && base.is_some_and(|base| base.covers(key));
             let Some((carried, continued, vague)) = remote.as_ref().and_then(|(origins, header, _, id)| {
                 let carried = origins.get(key)?;
                 let vague = other.is_none() && header.sections.is_none() && base.is_some_and(|base| base.snapshot != *id);
@@ -564,7 +568,10 @@ impl Plan {
                 if own.is_some() {
                     plan.announced.insert(key.into(), origin.into());
                     plan.unpublished |= remote.is_some() || base.is_none_or(|base| !base.covers(key));
-                    plan.fresh |= fresh;
+                }
+                if own.is_some() || remote.is_none() && base.is_some_and(|base| base.covers(key)) {
+                    plan.edited |= edited;
+                    plan.unrecorded |= unrecorded;
                 }
                 continue;
             };
@@ -575,7 +582,8 @@ impl Plan {
             plan.unmet |= own != other && !met && !waits;
             if own != other && !met && other.is_none() {
                 plan.unpublished = true;
-                plan.fresh |= fresh;
+                plan.edited |= edited;
+                plan.unrecorded |= unrecorded;
                 continue;
             }
             plan.agreed.insert(key.into(), carried.clone());
@@ -587,9 +595,15 @@ impl Plan {
                 plan.differs = true;
             } else if own.is_some() {
                 plan.clash = true;
+                if edited || other.is_none() || base.is_none_or(|base| !base.covers(key)) { disputed.push(key); }
             } else {
                 plan.adopted.push(key);
+                foreign = true;
+                continue;
             }
+            plan.edited |= edited;
+            plan.unrecorded |= unrecorded;
+            foreign |= !disputed.contains(&key);
         }
         let take = |keys: &mut dyn Iterator<Item = &str>| {
             let mut local = local.clone();
@@ -597,13 +611,15 @@ impl Plan {
             write_local(local)
         };
         plan.taken = take(&mut plan.agreed.keys().map(String::as_str))?;
+        let undisputed: Sections = plan.agreed.iter().filter(|(key, _)| !disputed.contains(&key.as_str())).map(|(key, origin)| (key.clone(), origin.clone())).collect();
+        plan.undisputed = (if foreign { take(&mut undisputed.keys().map(String::as_str))? } else { local_toml.to_owned() }, undisputed);
         plan.kept = if plan.adopted.is_empty() { local_toml.to_owned() } else { take(&mut plan.adopted.iter().copied())? };
         Ok(plan)
     }
 
     pub fn settled(&self) -> bool { !self.clash && !self.differs && !self.mine && !self.theirs && !self.unpublished && self.adopted.is_empty() }
 
-    pub fn waiting(&self) -> bool { self.unpublished && !self.differs && !self.mine && !self.fresh }
+    pub fn edited(&self, local_changed: bool) -> bool { self.edited || self.unrecorded && local_changed }
 
     pub fn direction(&self, local_changed: bool, remote_changed: bool) -> Direction {
         if self.clash { return Direction::Conflict; }

@@ -121,7 +121,8 @@ fn git_recovers_a_rejected_push_and_keeps_both_snapshots() {
     let winner = sync::extract_at("", &[], "first", 11).unwrap();
     a.write("Shared", &winner, false, "first").unwrap();
     let loser = sync::extract_at("", &[], "second", 12).unwrap();
-    assert!(matches!(b.write("Shared", &loser, false, "second"), Err(Issue::Git("push"))));
+    assert_eq!(b.write("Shared", &loser, false, "second"), Err(Issue::StoreChanged));
+    commit_like_the_previous_version(&b, "Shared", Some(&loser));
     let b = Store::git(&second, repository).unwrap();
     assert_eq!(b.read("Shared").unwrap(), Some(winner));
     let conflict = b.list().unwrap().into_iter().find(|entry| entry.name.starts_with("Shared (conflict ")).unwrap();
@@ -464,6 +465,20 @@ fn send_together(store: &Store, snapshots: &[(&str, String)]) {
     git_ok(checkout, "push", ["push", "--set-upstream", "origin", "HEAD"]).unwrap();
 }
 
+fn commit_like_the_previous_version(store: &Store, name: &str, text: Option<&str>) {
+    let path = store.root.join(format!("{name}.toml"));
+    if let Some(text) = text { fs::write(path, text).unwrap(); } else { fs::remove_file(path).unwrap(); }
+    record(store.root.parent().unwrap(), &format!(":(literal){STORE_DIR}/{name}.toml"), name).unwrap();
+}
+
+fn commit_the_refused_snapshot(home: &Path) {
+    let root = home.join("sync-repo");
+    let lost = String::from_utf8(git_ok(&root, "fsck", ["fsck", "--no-reflogs"]).unwrap().stdout).unwrap();
+    let commits: Vec<_> = lost.lines().filter_map(|line| line.strip_prefix("dangling commit ")).collect();
+    assert_eq!(commits.len(), 1, "{lost}");
+    git_ok(&root, "merge", ["merge", "--ff-only", commits[0]]).unwrap();
+}
+
 fn other_machine(dir: &TempDir, repository: &str) -> Store {
     let other = dir.0.join("other");
     let new = !other.exists();
@@ -622,10 +637,11 @@ fn sync_continues_after_an_abandoned_lock(lock_name: &str) {
     let snapshot = |machine: &str, at| sync::extract_at("", &[], machine, at).unwrap();
     send_together(&store, &["Shared", "Gone", "Same", "Lost"].map(|name| (name, snapshot("home", 1))));
     reject_pushes(&remote, true);
-    assert!(matches!(store.write("Unsent", &snapshot("home", 2), true, "home"), Err(Issue::Git("push"))));
-    assert!(matches!(store.write("Vanished", &snapshot("home", 2), true, "home"), Err(Issue::Git("push"))));
-    assert!(matches!(store.delete("Gone", "home"), Err(Issue::Git("push"))));
+    assert_eq!(store.write("Unsent", &snapshot("home", 2), true, "home"), Err(Issue::Git("push")));
+    assert_eq!(store.delete("Gone", "home"), Err(Issue::Git("push")));
     reject_pushes(&remote, false);
+    for name in ["Unsent", "Vanished"] { commit_like_the_previous_version(&store, name, Some(&snapshot("home", 2))); }
+    commit_like_the_previous_version(&store, "Gone", None);
     fs::write(store.root.join("Shared.toml"), snapshot("home", 3)).unwrap();
     fs::write(store.root.join("Broken.toml"), "partial [").unwrap();
     for name in ["Lost", "Vanished"] { fs::remove_file(store.root.join(format!("{name}.toml"))).unwrap(); }
@@ -750,18 +766,21 @@ fn a_first_snapshot_that_was_staged_and_then_lost_does_not_stop_sync() {
 }
 
 #[test]
-fn a_deletion_made_in_aster_is_sent_after_a_rejected_push() {
+fn a_rejected_deletion_leaves_the_snapshot_and_one_left_by_the_previous_version_is_sent() {
     let Some((dir, remote, home)) = git_fixture() else { return };
     let repository = remote.to_str().unwrap();
     let store = Store::git(&home, repository).unwrap();
     set_identity(&store, "Aster Test");
-    for name in ["Kept", "Gone"] { store.write(name, &sync::extract_at("", &[], "home", 1).unwrap(), true, "home").unwrap(); }
+    for name in ["Kept", "Gone", "Refused"] { store.write(name, &sync::extract_at("", &[], "home", 1).unwrap(), true, "home").unwrap(); }
     reject_pushes(&remote, true);
-    assert!(matches!(store.delete("Gone", "home"), Err(Issue::Git("push"))));
+    for _ in 0..2 { assert_eq!(Store::git(&home, repository).unwrap().delete("Refused", "home"), Err(Issue::Git("push"))); }
     reject_pushes(&remote, false);
-    Store::git(&home, repository).unwrap();
-    let names: Vec<_> = other_machine(&dir, repository).list().unwrap().into_iter().map(|entry| entry.name).collect();
-    assert_eq!(names, ["Kept"]);
+    commit_like_the_previous_version(&store, "Gone", None);
+    let names = || other_machine(&dir, repository).list().unwrap().into_iter().map(|entry| entry.name).collect::<BTreeSet<_>>();
+    let store = Store::git(&home, repository).unwrap();
+    assert_eq!(names(), BTreeSet::from(["Kept", "Refused"].map(String::from)));
+    store.delete("Refused", "home").unwrap();
+    assert_eq!(names(), BTreeSet::from(["Kept".to_owned()]));
 }
 
 fn local_opacity(home: &Path) -> f32 {
@@ -775,8 +794,16 @@ fn set_local_opacity(home: &Path, opacity: f32) {
     fs::write(path, config.to_text()).unwrap();
 }
 
-fn newer_settings_win_over_a_late_snapshot(synced_before: bool, manual: bool, uncommitted: bool) {
-    let case = format!("synced before {synced_before}, manual {manual}, uncommitted {uncommitted}");
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Left { Nothing, Commit, File }
+
+fn newer_settings_win_over_a_late_snapshot(synced_before: bool, manual: bool) {
+    for left in [Left::Nothing, Left::Commit, Left::File] { newer_settings_win(synced_before, manual, left); }
+}
+
+fn newer_settings_win(synced_before: bool, manual: bool, left: Left) {
+    if left == Left::File && !synced_before { return; }
+    let case = format!("synced before {synced_before}, manual {manual}, left in the clone {left:?}");
     let Some((dir, remote, home)) = git_fixture() else { return };
     let repository = remote.to_str().unwrap();
     set_identity(&Store::git(&home, repository).unwrap(), "Aster Test");
@@ -791,7 +818,8 @@ fn newer_settings_win_over_a_late_snapshot(synced_before: bool, manual: bool, un
         automatic_pass(&home, &config.sync)
     };
     assert!(matches!(failed, Err(Issue::Git("push"))), "{case}");
-    if uncommitted { git_ok(&home.join("sync-repo"), "reset", ["reset", "--soft", "HEAD~1"]).unwrap(); }
+    if left != Left::Nothing { commit_the_refused_snapshot(&home); }
+    if left == Left::File { git_ok(&home.join("sync-repo"), "reset", ["reset", "--soft", "HEAD~1"]).unwrap(); }
     set_local_opacity(&home, 0.6);
     assert!(matches!(automatic_pass(&home, &config.sync), Err(Issue::Git("push"))), "{case}");
     reject_pushes(&remote, false);
@@ -805,19 +833,20 @@ fn newer_settings_win_over_a_late_snapshot(synced_before: bool, manual: bool, un
 }
 
 #[test]
-fn newer_settings_win_over_a_first_snapshot_that_was_sent_late() { newer_settings_win_over_a_late_snapshot(false, false, false); }
+fn newer_settings_win_over_a_first_snapshot_that_was_sent_late() { newer_settings_win_over_a_late_snapshot(false, false); }
 
 #[test]
-fn newer_settings_win_over_an_automatic_snapshot_that_was_sent_late() { newer_settings_win_over_a_late_snapshot(true, false, false); }
+fn newer_settings_win_over_an_automatic_snapshot_that_was_sent_late() { newer_settings_win_over_a_late_snapshot(true, false); }
 
 #[test]
-fn newer_settings_win_over_a_manual_snapshot_that_was_sent_late() { newer_settings_win_over_a_late_snapshot(true, true, false); }
-
-#[test]
-fn newer_settings_win_over_an_uncommitted_snapshot_that_was_sent_late() { newer_settings_win_over_a_late_snapshot(true, false, true); }
+fn newer_settings_win_over_a_manual_snapshot_that_was_sent_late() { newer_settings_win_over_a_late_snapshot(true, true); }
 
 #[test]
 fn a_late_snapshot_still_conflicts_with_a_change_from_another_machine() {
+    for left in [Left::Nothing, Left::Commit] { a_late_snapshot_conflicts(left); }
+}
+
+fn a_late_snapshot_conflicts(left: Left) {
     let Some((dir, remote, home)) = git_fixture() else { return };
     let repository = remote.to_str().unwrap();
     set_identity(&Store::git(&home, repository).unwrap(), "Aster Test");
@@ -827,6 +856,7 @@ fn a_late_snapshot_still_conflicts_with_a_change_from_another_machine() {
     reject_pushes(&remote, true);
     assert!(automatic_pass(&home, &config.sync).is_err());
     reject_pushes(&remote, false);
+    if left == Left::Commit { commit_the_refused_snapshot(&home); }
     set_local_opacity(&home, 0.6);
     let laptop = sync::extract_at("[appearance]\nopacity = 0.8\n", &config.sync.parts, "Laptop", 7).unwrap();
     other_machine(&dir, repository).write("Shared", &laptop, false, "Laptop").unwrap();
@@ -836,7 +866,7 @@ fn a_late_snapshot_still_conflicts_with_a_change_from_another_machine() {
     let other = other_machine(&dir, repository);
     let mut kept: Vec<_> = other.list().unwrap().into_iter().map(|entry| opacity(&other.read(&entry.name).unwrap().unwrap())).collect();
     kept.sort_by(f32::total_cmp);
-    assert_eq!(kept, [0.5, 0.6, 0.8]);
+    assert_eq!(kept, if left == Left::Commit { vec![0.5, 0.6, 0.8] } else { vec![0.6, 0.8] });
 }
 
 #[test]
@@ -1049,12 +1079,49 @@ fn a_waiting_snapshot_pushed_after_another_machine_changes_nothing_in_the_clone(
     let store = open(&home);
     open(&other).write("Shared", &second, false, "travel").unwrap();
     let head = git_head(&home.join("sync-repo"), "HEAD").unwrap();
-    assert_eq!(store.offer("Shared", &third, "desk", Some(&first)), Err(Issue::StoreChanged));
+    assert_eq!(store.write_snapshot("Shared", &third, false, "desk", Some(Some(&first))), Err(Issue::StoreChanged));
     assert_eq!(git_head(&home.join("sync-repo"), "HEAD").unwrap(), head);
     assert_eq!(store.read("Shared").unwrap(), Some(first));
     let store = open(&home);
     assert_eq!(store.read("Shared").unwrap().as_ref(), Some(&second));
-    store.offer("Shared", &third, "desk", Some(&second)).unwrap();
+    store.write_snapshot("Shared", &third, false, "desk", Some(Some(&second))).unwrap();
     assert_eq!([open(&home), open(&other)].map(|store| store.read("Shared").unwrap()), [Some(third.clone()), Some(third)]);
     assert!(!home.join("sync-repo/.git/aster-offer").exists());
+}
+
+#[test]
+fn a_waiting_section_is_signed_when_the_repository_signs_its_commits() {
+    let Some((dir, remote, home)) = git_fixture() else { return };
+    let repository = remote.to_str().unwrap();
+    let key = dir.0.join("key");
+    let made = Command::new("ssh-keygen").args(["-q", "-t", "ed25519", "-N", "", "-C", "test", "-f"]).arg(&key).output().ok().filter(|output| output.status.success());
+    if prerequisite(made, "ssh-keygen").is_none() { return; }
+    let allowed = dir.0.join("allowed");
+    fs::write(&allowed, format!("* {}", fs::read_to_string(key.with_extension("pub")).unwrap())).unwrap();
+    let unix = |path: &Path| path.to_string_lossy().replace('\\', "/");
+    let sign = |store: &Store, sign: bool| {
+        for (name, value) in [("gpg.format", "ssh".to_owned()), ("user.signingkey", unix(&key)), ("commit.gpgsign", sign.to_string()), ("gpg.ssh.allowedSignersFile", unix(&allowed)), ("merge.verifySignatures", "true".into())] {
+            git_ok(store.root.parent().unwrap(), "config", ["config", name, &value]).unwrap();
+        }
+    };
+    let config = automatic_git(&home, repository, 0.4);
+    let store = Store::git(&home, repository).unwrap();
+    set_identity(&store, "Aster Test");
+    sign(&store, true);
+    let mut own = config.clone();
+    own.font.faint_opacity = 0.3;
+    fs::write(home.join("config.toml"), own.to_text()).unwrap();
+    let other = other_machine(&dir, repository);
+    sign(&other, true);
+    let laptop = sync::extract_at("[appearance]\nopacity = 0.8\n", &config.sync.parts, "Laptop", 7).unwrap();
+    other.write("Shared", &laptop, false, "Laptop").unwrap();
+    perform(&home.join("config.toml"), &Mutex::default(), "Desk", &config.sync, Operation::Download("Shared".into())).unwrap();
+    for _ in 0..3 { automatic_pass(&home, &config.sync).unwrap(); }
+    let sent = other_machine(&dir, repository);
+    assert!(sent.read("Shared").unwrap().unwrap().contains("faint-opacity"));
+    let log = git_ok(sent.root.parent().unwrap(), "log", ["log", "--format=%G?"]).unwrap();
+    assert_eq!(String::from_utf8(log.stdout).unwrap(), "G\nG\n");
+    sign(&store, false);
+    set_local_opacity(&home, 0.5);
+    for _ in 0..2 { automatic_pass(&home, &config.sync).unwrap(); }
 }
