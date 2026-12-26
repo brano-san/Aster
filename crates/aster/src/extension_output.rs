@@ -5,6 +5,8 @@ use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::time::{Duration, Instant};
 
 const LIMIT: usize = 64 * 1024;
+const CONTEXT: usize = 64 * 1024;
+const LINE_CONTEXT: usize = 4096;
 pub type Sources = BTreeMap<u64, OutputReader>;
 
 const BATCH: Duration = Duration::from_millis(50);
@@ -138,6 +140,13 @@ struct PendingLine {
 }
 
 impl PendingLine {
+    fn following(before: &[u8]) -> Self {
+        let text = String::from_utf8_lossy(before);
+        let mut lines: Vec<_> = text.split('\n').collect();
+        let begun = lines.pop().filter(|line| line.len() <= LINE_CONTEXT).unwrap_or_default();
+        Self { pem: PemState::after(&lines), text: begun.to_owned(), published: begun.len(), ..Self::default() }
+    }
+
     fn discard(&mut self, lost: &mut u64, gap: bool) {
         *lost += (self.text.len() - self.published) as u64;
         let mut pem = self.pem;
@@ -282,8 +291,15 @@ impl Stream {
                 if let Some(at) = due { schedule(&mut work.deadlines, pane, at); }
                 continue;
             }
+            let before = (patterns.is_some() && !self.pending.contains_key(&pane)).then(|| {
+                let unread = (end - *cursor) as usize;
+                let (mut before, _) = ring.since(cursor.saturating_sub(CONTEXT as u64), CONTEXT + unread);
+                before.truncate(before.len().saturating_sub(unread));
+                before
+            });
             let (bytes, skipped) = ring.since(*cursor, budget);
             drop(ring);
+            if let Some(before) = before { self.pending.insert(pane, PendingLine::following(&before)); }
             *lost += skipped;
             let pending = match std::str::from_utf8(&bytes) {
                 Err(e) if e.error_len().is_none() => bytes.len() - e.valid_up_to(),

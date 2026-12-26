@@ -1,6 +1,6 @@
 use crate::app::{App, Effect};
 use crate::panes::PaneId;
-use crate::secret_mask::Patterns;
+use crate::secret_mask::{Patterns, PemState};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -53,6 +53,7 @@ pub struct Job {
     pub profile: String,
     pub host: String,
     pub patterns: Option<Arc<Patterns>>,
+    pub pem: PemState,
 }
 
 impl App {
@@ -66,7 +67,7 @@ impl App {
         }
         let host = p.profile.ssh.as_deref().and_then(crate::ssh::parse_target).map(|target| target.host)
             .or_else(|| p.profile.socket.clone()).unwrap_or_default();
-        Some(Job { settings, profile: p.profile.name.clone(), host, patterns: self.secret_patterns.clone() })
+        Some(Job { settings, profile: p.profile.name.clone(), host, patterns: self.secret_patterns.clone(), pem: PemState::default() })
     }
 
     pub fn take_initial_log_job(&mut self, pane: PaneId) -> Option<Job> {
@@ -79,7 +80,8 @@ impl App {
     pub(crate) fn set_session_logging(&mut self, start: bool) {
         let Some(pane) = self.focused_pane() else { return };
         let job = if start {
-            let Some(job) = self.session_log_job(pane, true) else { return };
+            let Some(mut job) = self.session_log_job(pane, true) else { return };
+            if let Some(p) = self.panes.get(&pane) { job.pem = PemState::at_cursor(&p.terminal.lock()); }
             Some(job)
         } else { None };
         if let Some(p) = self.panes.get_mut(&pane) { p.log_override = Some(start); }

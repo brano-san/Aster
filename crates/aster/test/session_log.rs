@@ -96,7 +96,7 @@ fn log_file_names_use_the_local_day_across_midnight() {
 
 fn raw_job() -> Job {
     Job { settings: Settings { mode: Mode::RawBytes, folder: "logs".into(), file_name: "test.log".into() },
-        profile: String::new(), host: String::new(), patterns: None }
+        profile: String::new(), host: String::new(), patterns: None, pem: PemState::default() }
 }
 
 #[test]
@@ -336,4 +336,19 @@ fn raw_log_visits_masked_ranges_without_a_range_vector() {
     assert_eq!(out, "token=[redacted] ".repeat(128).as_bytes());
     eprintln!("WIRE raw mask calls={calls} growth={growth} bytes={bytes}");
     assert_eq!(growth, 0);
+}
+
+#[test]
+fn a_log_begun_inside_a_key_hides_the_rest_of_it() {
+    let dir = crate::test_dir::TestDir::new("log");
+    let (events, rx) = bounded(4);
+    let log = Log::new(Some(dir.clone()), Arc::new(move |_, active, error| { events.send((active, error)).unwrap(); }));
+    let wait = Duration::from_secs(5);
+    let key = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw";
+    log.set(Some(Job { patterns: Some(Arc::new(Patterns::compile(&[]).0)), pem: PemState::after(&["-----BEGIN PRIVATE KEY-----", key]), ..raw_job() }), 0);
+    log.record(format!("{key}\r\n-----END PRIVATE KEY-----\r\nREADME\r\n").as_bytes());
+    log.set(None, 0);
+    assert_eq!(rx.recv_timeout(wait).unwrap(), (true, None));
+    assert_eq!(rx.recv_timeout(wait).unwrap(), (false, None));
+    assert_eq!(std::fs::read_to_string(dir.join("logs/test.log")).unwrap(), "[redacted]\r\n[redacted]\r\nREADME\r\n");
 }

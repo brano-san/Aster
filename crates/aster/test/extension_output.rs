@@ -332,3 +332,33 @@ fn subscription_visits_masked_ranges_without_a_range_vector() {
     eprintln!("WIRE extension mask calls={calls} growth={growth} bytes={bytes}");
     assert_eq!(growth, 0);
 }
+
+#[test]
+fn a_subscription_begun_inside_a_key_hides_the_rest_of_it() {
+    let patterns = Patterns::compile(&[]).0;
+    let key = |i: usize| format!("\x1b[1m{i:03}MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw\x1b[0m\r\n");
+    let body: String = (0..20).map(key).collect();
+    let long: String = (0..3000).map(key).collect();
+    for (before, after, hidden) in [
+        (format!("$ cat key\r\n-----BEGIN PRIVATE KEY-----\r\n{body}"), body.clone(), true),
+        ("$ cat key\r\n-----BEGIN PRIV".into(), format!("ATE KEY-----\r\n{body}"), true),
+        (body.clone(), body.clone(), true),
+        (body[..body.len() - 20].into(), body[body.len() - 20..].into(), true),
+        (long, body.clone(), false),
+        (format!("$ cat cert\r\n-----BEGIN CERTIFICATE-----\r\n{body}"), body.clone(), false),
+        ("$ ".into(), "ls\r\nREADME\r\n".into(), false),
+        ("x".repeat(2 * LIMIT), "yy\r\n".into(), false),
+    ] {
+        let raw = RawOutput::default();
+        let sources = [(9, raw.reader().0)].into_iter().collect();
+        raw.append(before.as_bytes());
+        let mut stream = Stream::subscribe(&sources);
+        raw.append(after.as_bytes());
+        raw.append(b"plain text\r\n");
+        let mut seen = String::new();
+        stream.poll(&sources, Some(&patterns), Instant::now(), |_, text, _| { seen.push_str(text); true });
+        assert!(seen.ends_with("plain text\r\n"), "{seen}");
+        if hidden { assert!(!seen.contains("MIIE") && !seen.contains("ASCBKcw") && seen.contains("[redacted]"), "{before:.60?}: {seen}"); }
+        else { assert_eq!(seen, format!("{after}plain text\r\n"), "{before:.60?}"); }
+    }
+}

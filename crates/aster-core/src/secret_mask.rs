@@ -120,6 +120,12 @@ impl PemState {
 
     fn known(self) -> Option<bool> { (self.0 != Key::Assumed).then_some(self.0 == Key::Inside) }
 
+    pub fn after(lines: &[impl AsRef<str>]) -> Self {
+        let mut pem = Self::opening(lines);
+        for line in lines { pem.observe(&without_escapes(line.as_ref())); }
+        pem
+    }
+
     pub(crate) fn near(vt: &aster_vt::Terminal, row: i32) -> Self {
         preview_state(vt, row).unwrap_or_else(|| {
             let mut start = vt.logical_start(row - SCAN_LIMIT as i32);
@@ -131,6 +137,12 @@ impl PemState {
             }
             pem
         })
+    }
+
+    pub(crate) fn at_cursor(vt: &aster_vt::Terminal) -> Self {
+        let cursor = vt.buffer_lines().0 + vt.prompt_line().1 as i32;
+        let next = vt.read_logical_text(vt.logical_start(cursor), &mut String::new());
+        Self::near(vt, next)
     }
 
     fn opening(lines: impl IntoIterator<Item = impl AsRef<str>>) -> Self {

@@ -1360,6 +1360,32 @@ fn debug_actions_target_the_focused_terminal() {
 }
 
 #[test]
+fn debug_state_and_a_log_begun_inside_a_key_hide_it() {
+    let (mut a, _) = app();
+    a.apply_setting("privacy.mask-secrets", "screen-and-copies".into());
+    a.open_default_tab();
+    let mut logged = |output: &str| {
+        a.focused_terminal().unwrap().lock().feed(output.as_bytes());
+        a.take_effects();
+        for action in [Action::StartLogging, Action::DebugCopyState, Action::DebugSaveState] { a.run(action); }
+        let mut state = None;
+        for effect in a.take_effects() { match effect {
+            Effect::SessionLog(_, Some(job)) => state = Some(job.pem),
+            Effect::SetClipboard(text) | Effect::SaveState { text, .. } => assert!(!text.contains("MIIEvQ"), "{text}"),
+            _ => {}
+        } }
+        let mut state = state.unwrap();
+        state.observe("README").is_some()
+    };
+    let body: String = (0..300).map(|i| format!("{i:03}MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw\r\n")).collect();
+    assert!(!logged("$ "));
+    assert!(logged(&format!("cat key\r\n-----BEGIN PRIVATE KEY-----\r\n{body}")));
+    assert!(!logged("-----END PRIVATE KEY-----\r\n$ "));
+    assert!(logged(&format!("\x1bc\x1b[3J{}", &body[..41 * 10])));
+    assert!(!logged("$ "));
+}
+
+#[test]
 fn fixture_actions_only_record_the_new_tab_and_save_the_focused_pane() {
     let (mut a, mut gfx) = app();
     a.open_default_tab();

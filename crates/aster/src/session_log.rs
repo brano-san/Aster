@@ -157,7 +157,8 @@ fn run(job: Job, base: Option<&Path>, pid: u32, rx: Receiver<Message>, failed: &
     let name = file_name(&job.settings.file_name, &job.profile, &job.host, now, pid)?;
     std::fs::create_dir_all(&dir)?;
     let out = BufWriter::new(create(&dir, &name)?);
-    let stream = Stream::new(job.settings.mode, job.patterns);
+    let mut stream = Stream::new(job.settings.mode, job.patterns);
+    stream.pem = job.pem;
     opened();
     write_messages(stream, out, Instant::now, |next| match next {
         Some(at) => rx.recv_deadline(at),
