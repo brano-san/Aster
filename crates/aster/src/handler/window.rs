@@ -336,7 +336,6 @@ impl<P: Platform> WindowHandler<P::Windows> for Handler<P> {
             }
         }
         self.vault_access.remove(&id);
-        self.remotes.retain(|(w, _), _| *w != id);
         self.serials.retain(|(w, _), _| *w != id);
         let remaining: Vec<_> = self.sessions.keys().filter_map(|&(w, pane)| (w == id).then_some(pane)).collect();
         for pane in remaining { self.stop_session(id, pane, None, keep.contains(&pane)); }

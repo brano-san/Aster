@@ -433,6 +433,7 @@ pub struct Session {
     writable: Arc<AtomicBool>,
     pub file_owner: Option<Arc<AtomicU64>>,
     pub access_lease: Option<Sender<()>>,
+    pub remote: Option<crate::remote_reads::Control>,
     pub connection: Option<ConnectionNotice>,
     _lifetime: crate::pty_read::Lifetime,
 }
@@ -864,7 +865,7 @@ impl Session {
             let _ = exits.send((window, pane, id, code));
             wake();
         });
-        Ok(Session { file_owner: None, access_lease: None, connection: None, pty, writer: tx, ctx, pump: pump_tx, can_type_secret, writable, _lifetime: lifetime })
+        Ok(Session { file_owner: None, access_lease: None, remote: None, connection: None, pty, writer: tx, ctx, pump: pump_tx, can_type_secret, writable, _lifetime: lifetime })
     }
 
     pub fn id(&self) -> u64 { self.ctx.id }

@@ -386,24 +386,43 @@ fn a_change_refused_by_a_broken_file_is_written_over_its_repaired_text() {
     assert_eq!(bench.handler.writes.status(), ConfigStatus::Valid);
 }
 
+fn unreachable_client() -> aster_ssh::client::Request {
+    aster_ssh::client::Request {
+        destination: "nobody@host.invalid".into(),
+        resolve: |_, _| { std::thread::sleep(Duration::from_secs(20)); Err(std::io::ErrorKind::NotFound.into()) },
+        ..Default::default()
+    }
+}
+
 #[test]
 fn the_preview_of_a_remote_file_is_cancelled_when_its_pane_moves() {
     let mut bench = Bench::new();
     let (first, _second) = (bench.open(1), bench.open(2));
-    let pane = bench.pane(&first);
-    let request = aster_ssh::client::Request {
-        destination: "nobody@host.invalid".into(),
-        resolve: |_, _| { std::thread::sleep(Duration::from_secs(20)); Err(std::io::ErrorKind::NotFound.into()) },
-        ..Default::default()
-    };
-    let (connection, client) = aster_ssh::client::start_with_reads(request, |error| error.into(), |_| String::new(), None);
+    let pane = bench.start_shell(&first);
+    let (connection, client) = aster_ssh::client::start_with_reads(unreachable_client(), |error| error.into(), |_| String::new(), None);
     let _reads = client.clone();
     let (control, tickets) = crate::remote_reads::Control::new(connection.input.clone(), client);
-    bench.handler.remotes.insert((1, pane), control);
+    bench.handler.sessions.get_mut(&(1, pane)).unwrap().remote = Some(control);
     bench.handler.effect(&first, Effect::Files { pane, request: aster_core::files::FileRequest::View { remote: "/big.png".into(), preview: true, target: Some(pane) } });
     let ticket = tickets.try_recv().unwrap();
     assert!(!crate::remote_reads::cancelled(&ticket));
     bench.handler.effect(&first, Effect::MovePaneWindow { pane, target: Some(2), point: None });
-    assert!(bench.handler.remotes.contains_key(&(2, pane)));
+    assert!(bench.handler.sessions[&(2, pane)].remote.is_some());
     assert!(crate::remote_reads::cancelled(&ticket));
+}
+
+#[test]
+fn stopping_a_remote_session_closes_its_input_before_the_cleanup_runs() {
+    let mut bench = Bench::new();
+    let window = bench.open(1);
+    let pane = bench.start_shell(&window);
+    let (_connection, client) = aster_ssh::client::start_with_reads(unreachable_client(), |error| error.into(), |_| String::new(), None);
+    let (input, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let (control, _tickets) = crate::remote_reads::Control::new(input, client);
+    bench.handler.sessions.get_mut(&(1, pane)).unwrap().remote = Some(control);
+    let (release, held) = crossbeam_channel::bounded::<()>(0);
+    assert!(bench.handler.local_spawns.enqueue_save(move || { let _ = held.recv(); }));
+    bench.handler.effect(&window, Effect::Kill { pane, host_id: None });
+    assert!(matches!(received.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)));
+    drop(release);
 }

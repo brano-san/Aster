@@ -110,7 +110,7 @@ impl<P: Platform> Handler<P> {
                     true
                 }));
                 if let Some(mut session) = self.try_session(start, stream.wrap(remote.spawned), terminal, false) {
-                    self.remotes.insert((id, pane), remote.control);
+                    session.remote = Some(remote.control);
                     session.file_owner = Some(owner);
                     session.access_lease = Some(lease);
                     self.sessions.insert((id, pane), session);
@@ -159,6 +159,7 @@ impl<P: Platform> Handler<P> {
         if let Some(session) = self.sessions.remove(&(window, pane)) {
             let mut session = session;
             session.access_lease.take();
+            session.remote.take();
             self.relocate_access(window, pane, None);
             self.local_spawns.stop(session, detach);
         } else if let Some(host_id) = host_id.filter(|_| !detach) {
@@ -211,14 +212,11 @@ impl<P: Platform> Handler<P> {
         self.scans.cancel(old);
         let new = (to, pane);
         if let Some(raw) = source.output.remove(&pane) { target.output.insert(pane, raw); }
-        if let Some(session) = self.sessions.remove(&old) {
+        if let Some(mut session) = self.sessions.remove(&old) {
+            if let Some(remote) = &mut session.remote { remote.cancel_preview(); }
             if let Some(owner) = &session.file_owner { owner.store(to, std::sync::atomic::Ordering::Release); }
             session.move_output(target.flow.clone());
             self.sessions.insert(new, session);
-        }
-        if let Some(mut input) = self.remotes.remove(&old) {
-            input.cancel_preview();
-            self.remotes.insert(new, input);
         }
         if let Some(serial) = self.serials.remove(&old) { self.serials.insert(new, serial); }
         self.local_spawns.move_pending(old, new);
@@ -239,7 +237,6 @@ impl<P: Platform> Handler<P> {
             Err((error, spawned)) => {
                 self.local_spawns.rollback(*spawned, reattached);
                 self.extensions.watch(pane, None);
-                self.remotes.remove(&(window, pane));
                 self.serials.remove(&(window, pane));
                 terminal.lock().set_image_shell_pid(0);
                 if let Some(state) = self.windows.get_mut(&window) {
@@ -356,7 +353,7 @@ impl<P: Platform> Handler<P> {
                     continue;
                 }
                 crate::remote::Update::Event(event) => {
-                    if self.remotes.get(&(wid, pane)).is_some_and(|remote| remote.input.same_channel(&source)) {
+                    if self.sessions.get(&(wid, pane)).and_then(|session| session.remote.as_ref()).is_some_and(|remote| remote.input.same_channel(&source)) {
                         if let Some(state) = self.windows.get_mut(&wid) { state.app.ssh_event(pane, event); }
                     }
                     continue;
@@ -364,7 +361,7 @@ impl<P: Platform> Handler<P> {
                 crate::remote::Update::File(reply) => (reply, None),
                 crate::remote::Update::Read(answer) => answer.take(),
             };
-            let remote = self.remotes.get(&(wid, pane));
+            let remote = self.sessions.get(&(wid, pane)).and_then(|session| session.remote.as_ref());
             let destination = crate::remote::reply_window(wid, remote.map(|r| &r.input), &source, &reply, |target| {
                 let owner = self.pane_owner(wid, target);
                 self.windows.get(&owner)?.app.terminal(target).map(|_| owner)
@@ -413,7 +410,6 @@ impl<P: Platform> Handler<P> {
             if let Some(session) = self.sessions.remove(&(wid, pane)).filter(|_| manual_retry || policy == Some(OnExit::Reconnect)) {
                 session.abandon_transfer();
             }
-            self.remotes.remove(&(wid, pane));
             self.relocate_access(wid, pane, None);
             if manual_retry {
                 if let Some(state) = self.windows.get_mut(&wid) {
@@ -476,12 +472,11 @@ impl<P: Platform> Handler<P> {
     pub(super) fn kill_session(&mut self, id: WindowId, pane: PaneId, host_id: Option<u64>) {
         self.local_spawns.take_pending((id, pane));
         self.serials.remove(&(id, pane));
-        self.remotes.remove(&(id, pane));
         self.stop_session(id, pane, host_id, false);
     }
 
     pub(super) fn answer_ssh_prompt(&self, id: WindowId, pane: PaneId, answer: aster_proto::ssh::InteractiveAnswer) {
-        if let Some(remote) = self.remotes.get(&(id, pane)) {
+        if let Some(remote) = self.sessions.get(&(id, pane)).and_then(|session| session.remote.as_ref()) {
             let message = if answer.answers.is_none() { aster_ssh::console::Input::Close } else { aster_ssh::console::Input::Interactive(answer) };
             let _ = remote.input.send(message);
         }
@@ -489,7 +484,7 @@ impl<P: Platform> Handler<P> {
 
     pub(super) fn open_remote_shell(&mut self, id: WindowId, pane: PaneId, command: aster_proto::remote_shell::Command) {
         let owner = self.pane_owner(id, pane);
-        if !self.remotes.get(&(owner, pane)).is_some_and(|remote| remote.input.send(aster_ssh::console::Input::RemoteShell(command)).is_ok()) {
+        if !self.sessions.get(&(owner, pane)).and_then(|session| session.remote.as_ref()).is_some_and(|remote| remote.input.send(aster_ssh::console::Input::RemoteShell(command)).is_ok()) {
             if let Some(w) = self.windows.get_mut(&id) { w.app.remote_shell_unavailable(); }
         }
     }
@@ -522,11 +517,11 @@ impl<P: Platform> Handler<P> {
         if matches!(request, aster_core::files::FileRequest::View { preview: true, .. }) {
             if let Some(state) = self.windows.get_mut(&id) {
                 if let Some(old) = state.preview.replace(pane).filter(|old| *old != pane) {
-                    if let Some(remote) = self.remotes.get_mut(&(id, old)) { remote.cancel_preview(); }
+                    if let Some(remote) = self.sessions.get_mut(&(id, old)).and_then(|session| session.remote.as_mut()) { remote.cancel_preview(); }
                 }
             }
         }
-        let sent = self.remotes.get_mut(&(id, pane)).is_some_and(|r| r.submit(request, &self.downloads, &failed));
+        let sent = self.sessions.get_mut(&(id, pane)).and_then(|session| session.remote.as_mut()).is_some_and(|r| r.submit(request, &self.downloads, &failed));
         if !sent {
             if let Some(s) = self.windows.get_mut(&id) {
                 s.app.files_reply(pane, failed);

@@ -48,7 +48,7 @@ impl<P: Platform> Handler<P> {
         }
         if let Some(state) = self.windows.get_mut(&id) {
             if let Some(pane) = state.preview.filter(|&pane| state.app.files_page().is_none_or(|page| page.pane != pane)) {
-                if let Some(remote) = self.remotes.get_mut(&(id, pane)) { remote.cancel_preview(); }
+                if let Some(remote) = self.sessions.get_mut(&(id, pane)).and_then(|session| session.remote.as_mut()) { remote.cancel_preview(); }
                 state.preview = None;
             }
             state.views.retain(|pane| state.app.terminal(pane).is_some());
@@ -228,7 +228,7 @@ impl<P: Platform> Handler<P> {
             Effect::SshInteractive { pane, answer } => self.answer_ssh_prompt(id, pane, answer),
             Effect::RemoteShell { pane, command } => self.open_remote_shell(id, pane, command),
             Effect::SshHostKey { pane, answer } => {
-                if let Some(remote) = self.remotes.get(&(id, pane)) {
+                if let Some(remote) = self.sessions.get(&(id, pane)).and_then(|session| session.remote.as_ref()) {
                     let _ = remote.input.send(aster_ssh::console::Input::HostKey(answer));
                 }
             }
@@ -249,7 +249,7 @@ impl<P: Platform> Handler<P> {
                 self.start_status_checks();
             }
             Effect::SshForward { pane, command } => {
-                if let Some(remote) = self.remotes.get(&(id, pane)) {
+                if let Some(remote) = self.sessions.get(&(id, pane)).and_then(|session| session.remote.as_ref()) {
                     let _ = remote.input.send(aster_ssh::console::Input::Forward(command));
                 }
             }
