@@ -75,6 +75,13 @@ impl HandlerWithMarks<'_> {
         if self.graphics.placed(alt) { self.graphics.overwrite(alt, line.0, range.start, range.len()); }
     }
 
+    fn release_edge(&mut self, c: char) {
+        let cursor = &self.term.grid().cursor;
+        let edge = self.term.columns().saturating_sub(c.width().unwrap_or(0));
+        let (point, wraps) = (cursor.point, cursor.input_needs_wrap);
+        if !wraps && point.column.0 < edge && edge < self.term.columns() { self.term.grid_mut()[point.line][Column(edge)].flags.remove(crate::Flags::WIDE_CHAR_SPACER); }
+    }
+
     fn shifted_cells(&mut self) {
         let line = self.term.grid().cursor.point.line;
         crate::command_marks::normalize_row(&mut self.term.grid_mut()[line]);
@@ -101,8 +108,10 @@ impl HandlerWithMarks<'_> {
             let at = crate::graphemes::Clusters::previous(self.term).unwrap_or(self.term.grid().cursor.point);
             self.clusters.combine(&mut self.term.grid_mut()[at],c);
         } else {
+            let inserts = self.term.mode().contains(TermMode::INSERT);
+            if inserts { self.release_edge(c); }
             self.term.input(c);
-            if self.term.mode().contains(TermMode::INSERT) { self.shifted_cells(); }
+            if inserts { self.shifted_cells(); }
         }
         if self.detect_progress && !alt && !self.marks.prompt_open { self.progress.input(self.term, c); }
         if self.private && c.width() == Some(0) {

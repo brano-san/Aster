@@ -161,3 +161,13 @@ fn a_resized_cursor_stays_on_its_cell_in_a_line_with_wide_characters() {
     } } }
     assert!(bad.is_empty(), "{bad:#?}");
 }
+
+#[test]
+fn text_inserted_before_a_wide_character_at_the_edge_stays_whole() {
+    for (before, inserted, expected) in [("abcd界", "x", "axbcd"), ("abcd界", "xy", "axybcd"), ("ab界界", "é", "aéb界"), ("abc界e", "漢", "a漢bc"), ("界界界", "xyz", "xyz界")] {
+        let mut t = Terminal::new(Size::new(6, 2), Options::default(), Arc::new(|_| {}));
+        let start = if before.starts_with('a') { "\x1b[1;2H" } else { "\r" };
+        t.feed(format!("{before}{start}\x1b[4h{inserted}").as_bytes());
+        assert_eq!(t.screen_text().lines().next().unwrap().trim_end(), expected, "{inserted} into {before}");
+    }
+}
