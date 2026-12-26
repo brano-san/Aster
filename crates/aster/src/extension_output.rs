@@ -255,6 +255,7 @@ impl Stream {
     pub fn dispatch(&mut self, sources: &Sources, work: &mut Schedule, patterns: Option<&Patterns>, now: Instant, mut send: impl FnMut(u64, &str, u64) -> bool) {
         self.sent.retain(|(time, _)| now.duration_since(*time) < Duration::from_secs(1));
         self.queued.extend(work.ready.iter().copied());
+        if patterns.is_none() { self.pending.clear(); }
         let mut budget = LIMIT - self.sent.iter().map(|(_, n)| n).sum::<usize>();
         let capacity = self.sent.len() < 20;
         use std::ops::Bound::{Excluded, Unbounded};

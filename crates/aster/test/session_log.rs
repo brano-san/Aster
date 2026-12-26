@@ -352,3 +352,33 @@ fn a_log_begun_inside_a_key_hides_the_rest_of_it() {
     assert_eq!(rx.recv_timeout(wait).unwrap(), (false, None));
     assert_eq!(std::fs::read_to_string(dir.join("logs/test.log")).unwrap(), "[redacted]\r\n[redacted]\r\nREADME\r\n");
 }
+
+#[test]
+fn switching_the_mask_keeps_the_state_of_a_key() {
+    let mask = Some(Arc::new(Patterns::compile(&[]).0));
+    let begin = "-----BEGIN PRIVATE KEY-----\n";
+    let key = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw\n";
+    let end = "-----END PRIVATE KEY-----\n";
+    for mode in [Mode::PlainText, Mode::RawBytes] { for size in [1, 7, 4096] {
+        let logged = |initial: PemState, steps: &[(bool, String)]| {
+            let mut stream = Stream::new(mode, None);
+            stream.pem = initial;
+            let mut out = Vec::new();
+            for (masked, text) in steps {
+                stream.set_mask(mask.clone().filter(|_| *masked));
+                for part in text.as_bytes().chunks(size) { stream.feed(part, &mut out).unwrap(); }
+            }
+            stream.finish(&mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let inside = PemState::after(&["-----BEGIN PRIVATE KEY-----"]);
+        let names = "README\nsrc\n";
+        assert_eq!(logged(inside, &[(false, format!("{key}{end}")), (true, names.into())]), format!("{key}{end}{names}"), "{mode:?} {size}");
+        assert_eq!(logged(PemState::default(), &[(true, format!("{begin}{key}")), (false, end.into()), (true, names.into())]), format!("[redacted]\n[redacted]\n{end}{names}"), "{mode:?} {size}");
+        assert_eq!(logged(PemState::default(), &[(false, format!("{begin}{key}")), (true, format!("{key}{end}{names}"))]), format!("{begin}{key}[redacted]\n[redacted]\n{names}"), "{mode:?} {size}");
+        assert_eq!(logged(PemState::default(), &[(false, format!("\x1b[1m{}\x1b[0m\n", begin.trim_end())), (true, key.into())]).lines().last(), Some("[redacted]"), "{mode:?} {size}");
+        let token = logged(PemState::default(), &[(false, "a token=exam".into()), (true, "ple\nnext\n".into())]);
+        assert!(!token.contains("ple") && token.ends_with("[redacted]\nnext\n"), "{mode:?} {size} {token}");
+        assert_eq!(logged(PemState::default(), &[(false, format!("{}\nshort", "x".repeat(LIMIT + 5))), (true, " line\n".into())]).lines().last(), Some("short line"), "{mode:?} {size}");
+    } }
+}

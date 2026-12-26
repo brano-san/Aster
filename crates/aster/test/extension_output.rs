@@ -362,3 +362,28 @@ fn a_subscription_begun_inside_a_key_hides_the_rest_of_it() {
         else { assert_eq!(seen, format!("{after}plain text\r\n"), "{before:.60?}"); }
     }
 }
+
+#[test]
+fn switching_the_mask_keeps_the_state_of_a_key_in_a_subscription() {
+    let patterns = Patterns::compile(&[]).0;
+    let begin = "-----BEGIN PRIVATE KEY-----\n";
+    let key = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw\n";
+    let end = "-----END PRIVATE KEY-----\n";
+    let sent = |steps: &[(bool, String)]| {
+        let raw = RawOutput::default();
+        let sources = [(9, raw.reader().0)].into_iter().collect();
+        let mut stream = Stream::subscribe(&sources);
+        let mut seen = String::new();
+        let mut last = None;
+        for (masked, text) in steps {
+            if last.replace(*masked).is_some_and(|last| last != *masked) { stream.privacy_changed(); }
+            raw.append(text.as_bytes());
+            stream.poll(&sources, Some(&patterns).filter(|_| *masked), Instant::now(), |_, text, _| { seen.push_str(text); true });
+        }
+        seen
+    };
+    let names = "README\nsrc\n";
+    assert_eq!(sent(&[(true, format!("{begin}{key}")), (false, end.into()), (true, names.into())]), format!("[redacted]\n[redacted]\n{end}{names}"));
+    assert_eq!(sent(&[(true, names.into()), (false, format!("{begin}{key}")), (true, format!("{key}{end}{names}"))]), format!("{names}{begin}{key}[redacted]\n[redacted]\n{names}"));
+    assert_eq!(sent(&[(false, format!("{begin}{key}")), (true, format!("{key}{end}{names}"))]), format!("{begin}{key}[redacted]\n[redacted]\n{names}"));
+}

@@ -302,12 +302,13 @@ struct Stream {
     alternate: bool,
     carriage_return: bool,
     line: Vec<u8>,
+    written: usize,
     oversized: bool,
 }
 
 impl Stream {
     fn new(mode: Mode, mask: Option<Arc<Patterns>>) -> Self {
-        Self { mode, line_mask: mask.clone(), mask, pem: Default::default(), escape: Escape::Text, line: Vec::new(), oversized: false,
+        Self { mode, line_mask: mask.clone(), mask, pem: Default::default(), escape: Escape::Text, line: Vec::new(), written: 0, oversized: false,
             csi: Vec::new(), alternate: false, carriage_return: false }
     }
 
@@ -317,8 +318,8 @@ impl Stream {
     }
 
     fn feed(&mut self, bytes: &[u8], out: &mut impl Write) -> io::Result<()> {
-        if self.mode == Mode::RawBytes && self.line_mask.is_none() { return out.write_all(bytes); }
-        for &b in bytes {
+        if self.mode == Mode::RawBytes && self.line_mask.is_none() { return self.pass(bytes, out); }
+        for (index, &b) in bytes.iter().enumerate() {
             let mut b = b;
             if self.mode == Mode::PlainText {
                 let alternate = self.alternate;
@@ -336,14 +337,14 @@ impl Stream {
                 if self.carriage_return && b != b'\n' {
                     if self.oversized { out.write_all(b"\n")?; self.oversized = false; }
                     self.line.clear();
+                    self.written = 0;
                     self.carriage_return = false;
                 }
             }
             if b == b'\n' {
                 self.commit(out)?;
                 out.write_all(b"\n")?;
-            } else if self.mode == Mode::RawBytes && self.line_mask.is_none() {
-                out.write_all(&[b])?;
+                if self.mode == Mode::RawBytes && self.line_mask.is_none() { return self.pass(&bytes[index + 1..], out); }
             } else if !self.oversized {
                 self.line.push(b);
                 if self.line.len() == LIMIT {
@@ -354,6 +355,22 @@ impl Stream {
             }
         }
         Ok(())
+    }
+
+    fn pass(&mut self, bytes: &[u8], out: &mut impl Write) -> io::Result<()> {
+        for part in bytes.split_inclusive(|b| *b == b'\n') {
+            let body = part.strip_suffix(b"\n");
+            let chunk = body.unwrap_or(part);
+            self.oversized |= self.line.len() + chunk.len() >= LIMIT;
+            if self.oversized { self.line.clear(); } else { self.line.extend_from_slice(chunk); }
+            if body.is_some() {
+                self.pem.follow(&self.line);
+                self.line.clear();
+                self.oversized = false;
+            }
+        }
+        self.written = self.line.len();
+        out.write_all(bytes)
     }
 
     fn plain_byte(&mut self, b: u8) -> Option<u8> {
@@ -387,24 +404,26 @@ impl Stream {
     fn commit(&mut self, out: &mut impl Write) -> io::Result<()> {
         self.oversized = false;
         self.carriage_return = false;
-        if self.mode == Mode::PlainText {
-            let line = display_line(&self.line);
-            if let Some(mask) = &self.line_mask { out.write_all(mask.redact_line(&line, &mut self.pem).as_bytes())?; }
-            else { out.write_all(line.as_bytes())?; }
-        } else if let Some(mask) = &self.line_mask {
-            let (line, offsets) = raw_line(&self.line);
+        let plain = self.mode == Mode::PlainText;
+        let (line, offsets) = if plain { (display_line(&self.line), Vec::new()) } else { raw_line(&self.line) };
+        let bytes = if plain { line.as_bytes() } else { &self.line };
+        let mut last = self.line[..self.written].iter().zip(bytes).take_while(|(before, now)| before == now).count();
+        while plain && !line.is_char_boundary(last) { last -= 1; }
+        if let Some(mask) = &self.line_mask {
             let offset = |index: usize| if offsets.is_empty() { index } else { offsets[index] };
-            let mut last = 0;
             let mut result = Ok(());
             mask.visit_stream_spans(&line, &mut self.pem, |span| {
-                if result.is_err() { return; }
-                result = out.write_all(&self.line[last..offset(span.start)]).and_then(|_| out.write_all(b"[redacted]"));
-                last = offset(span.end);
+                let (start, end) = (offset(span.start), offset(span.end));
+                if result.is_err() || end <= last { return; }
+                result = out.write_all(&bytes[last..start.max(last)]).and_then(|_| out.write_all(b"[redacted]"));
+                last = end;
             });
             result?;
-            out.write_all(&self.line[last..])?;
-        } else { out.write_all(&self.line)?; }
+        } else { self.pem.follow(bytes); }
+        out.write_all(&bytes[last..])?;
+        drop(line);
         self.line.clear();
+        self.written = 0;
         self.line_mask.clone_from(&self.mask);
         Ok(())
     }

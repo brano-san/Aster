@@ -209,6 +209,10 @@ impl PemState {
         }))
     }
 
+    pub fn follow(&mut self, line: &[u8]) {
+        if self.0 == Key::Assumed || line.contains(&b'-') { self.observe(&without_escapes(&String::from_utf8_lossy(line))); }
+    }
+
     pub fn observe(&mut self, line: &str) -> Option<Range<usize>> {
         #[cfg(test)]
         VISITS.with(|n| n.set(n.get() + 1));
