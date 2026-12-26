@@ -301,7 +301,7 @@ impl<P: Platform> Handler<P> {
         use aster_core::sync::{Issue, Operation, Status};
         if operation == Operation::Automatic && !self.sync_view.allows_automatic() { return; }
         if !self.config.sync.ready() || self.sync_requested.is_some() || self.config_startup != ConfigStartup::Ready
-            || self.raw_save_pending || self.restarting || self.config.read_only() && operation != Operation::List { return; }
+            || self.raw_save_pending || self.phase.restarting() || self.config.read_only() && operation != Operation::List { return; }
         let preferences = self.config.sync.clone();
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.sync_requested = Some((preferences.clone(), cancelled.clone()));

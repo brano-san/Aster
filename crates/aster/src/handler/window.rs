@@ -10,7 +10,7 @@ impl<P: Platform> WindowHandler<P::Windows> for Handler<P> {
     }
 
     fn tray_enabled(&self) -> bool {
-        self.config.appearance.tray && !self.restarting && !self.installation_quit
+        self.config.appearance.tray && !self.phase.leaving()
     }
 
     fn confirming_close(&self, window: &Win<P>) -> bool {
@@ -36,7 +36,7 @@ impl<P: Platform> WindowHandler<P::Windows> for Handler<P> {
             self.quit_for_installation();
             return false;
         }
-        if self.restarting || self.restart_preparing || self.installation_quit { return false; }
+        if !self.phase.running() { return false; }
         self.launches.queue_background() || !self.waiting_queries.is_empty() || self.launches.startup.as_ref().is_some_and(|r| r.command == crate::cli::Command::Window)
     }
 
@@ -155,7 +155,7 @@ impl<P: Platform> WindowHandler<P::Windows> for Handler<P> {
     }
 
     fn event(&mut self, window: &Win<P>, event: Event) {
-        if self.restarting { return; }
+        if self.phase.restarting() { return; }
         if matches!(event, Event::AccessibilityRefresh) {
             if let Some(state) = self.windows.get_mut(&window.id()) {
                 if publish_accessibility(window, || state.app.accessibility_tree()) { window.request_redraw(); }
@@ -253,13 +253,13 @@ impl<P: Platform> WindowHandler<P::Windows> for Handler<P> {
     }
 
     fn before_wait(&mut self, now: std::time::Instant) -> Option<std::time::Instant> {
-        if let Some((cause, exe, deadline)) = self.restart_wait.take() {
+        if let Some((cause, exe, deadline)) = self.phase.take_wait() {
             if !self.resuming_shells() {
                 self.prepare_restart_session(cause, exe);
             } else if now >= deadline {
                 self.restart_error(cause, aster_core::session_manager::resume_timeout());
             } else {
-                self.restart_wait = Some((cause, exe, deadline));
+                self.phase = Phase::Waiting(cause, exe, deadline);
             }
         }
         if self.checkpoint_schedule.due(now) { self.checkpoint_session(); }
@@ -267,24 +267,24 @@ impl<P: Platform> WindowHandler<P::Windows> for Handler<P> {
         let idle = self.idle_uploads.expire(now, |id| {
             if let Some(state) = self.windows.get_mut(&id) { state.gfx.uploads.release_idle(); }
         });
-        self.checkpoint_schedule.deadline().into_iter().chain(idle).chain(self.restart_wait.as_ref().map(|wait| wait.2)).chain(self.writes.retry_at()).min()
+        self.checkpoint_schedule.deadline().into_iter().chain(idle).chain(self.phase.deadline()).chain(self.writes.retry_at()).min()
     }
 
     fn before_wake(&mut self) {
-        if self.installation_quit { return; }
+        if matches!(self.phase, Phase::Uninstalling) { return; }
         self.drain_updates();
-        if self.restarting { return; }
+        if self.phase.restarting() { return; }
         self.drain_store();
-        if !self.restarting { self.drain_exits(); }
+        if !self.phase.restarting() { self.drain_exits(); }
     }
 
     fn effects_ready(&mut self, window: &Win<P>) {
-        if self.installation_quit || self.restarting { return self.close_window(window); }
+        if self.phase.leaving() { return self.close_window(window); }
         self.apply(window, false);
     }
 
     fn woken(&mut self, window: &Win<P>) {
-        if self.installation_quit || self.restarting { return self.close_window(window); }
+        if self.phase.leaving() { return self.close_window(window); }
         if self.startup_config.as_ref().is_some_and(|(id, _)| *id == window.id()) {
             if let Some((_, config)) = self.startup_config.take() {
                 self.finish_config_start(window, Some(*config));
@@ -295,7 +295,7 @@ impl<P: Platform> WindowHandler<P::Windows> for Handler<P> {
             self.apply_window_prefs(window);
         }
         self.drain_requests(window);
-        if self.installation_quit {
+        if self.phase.leaving() {
             return self.close_window(window);
         }
         if let Some(s) = self.windows.get_mut(&window.id()) {
@@ -313,7 +313,7 @@ impl<P: Platform> WindowHandler<P::Windows> for Handler<P> {
 
     fn destroyed(&mut self, window: &Win<P>) {
         let id = window.id();
-        let keep = if self.restarting {
+        let keep = if self.phase.restarting() {
             self.restart_revision.take_confirmed(id)
         } else { Default::default() };
         if self.retry_save {
@@ -325,7 +325,7 @@ impl<P: Platform> WindowHandler<P::Windows> for Handler<P> {
         self.search_requests.cancel(id);
         self.local_spawns.cancel_window(id, &keep);
         if let Some(mut s) = self.windows.remove(&id) {
-            if !self.windows.is_empty() && !self.restarting && self.config.terminal.remember_closed_tabs {
+            if !self.windows.is_empty() && !self.phase.restarting() && self.config.terminal.remember_closed_tabs {
                 self.retired.retain(s.app.take_closing_snapshot().unwrap_or_else(|| s.app.session_snapshot()));
             }
             s.app.close_all();
@@ -344,7 +344,7 @@ impl<P: Platform> WindowHandler<P::Windows> for Handler<P> {
         self.checkpoint_schedule = Default::default();
         self.checkpoint_session();
         if self.windows.is_empty() { self.closing_session = false; }
-        else if primary && !self.restarting && !self.installation_quit {
+        else if primary && !self.phase.leaving() {
             self.window_prefs_dirty = true;
             self.waker.wake();
         }

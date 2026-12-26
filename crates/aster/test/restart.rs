@@ -136,3 +136,29 @@ fn a_checkpoint_keeps_closed_tabs_without_their_output() {
     assert!(output(&app.session_snapshot()).contains("closed output"));
     assert_eq!(output(&checkpoint(&app, true)), "");
 }
+
+#[test]
+fn the_phase_of_a_restart_never_leaves_an_exit() {
+    let states = || {
+        let wait = Phase::Waiting(Restart::Settings(1), PathBuf::from("app"), Instant::now());
+        [Phase::Running, Phase::Preparing, wait, Phase::Restarting, Phase::Uninstalling]
+    };
+    let name = |phase: &Phase| match phase {
+        Phase::Running => "running",
+        Phase::Preparing => "preparing",
+        Phase::Waiting(..) => "waiting",
+        Phase::Restarting => "restarting",
+        Phase::Uninstalling => "uninstalling",
+    };
+    let after = |change: fn(&mut Phase)| states().map(|mut phase| {
+        change(&mut phase);
+        name(&phase)
+    });
+    assert_eq!(after(Phase::prepare), ["preparing", "preparing", "preparing", "restarting", "uninstalling"]);
+    assert_eq!(after(Phase::cancel), ["running", "running", "running", "restarting", "uninstalling"]);
+    assert_eq!(after(|phase| { phase.take_wait(); }), ["running", "preparing", "preparing", "restarting", "uninstalling"]);
+    assert_eq!(states().map(|mut phase| phase.take_wait().is_some()), [false, false, true, false, false]);
+    assert_eq!(states().map(|phase| phase.deadline().is_some()), [false, false, true, false, false]);
+    assert_eq!(states().map(|phase| phase.running()), [true, false, false, false, false]);
+    assert_eq!(states().map(|phase| phase.leaving()), [false, false, false, true, true]);
+}

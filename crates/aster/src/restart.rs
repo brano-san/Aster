@@ -1,7 +1,50 @@
+use crate::update::Restart;
 use aster_core::session::{SessionState, WindowState};
 use std::collections::HashSet;
 use std::io;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+#[derive(Default)]
+pub enum Phase {
+    #[default]
+    Running,
+    Preparing,
+    Waiting(Restart, PathBuf, Instant),
+    Restarting,
+    Uninstalling,
+}
+
+impl Phase {
+    pub fn running(&self) -> bool { matches!(self, Self::Running) }
+
+    pub fn restarting(&self) -> bool { matches!(self, Self::Restarting) }
+
+    pub fn leaving(&self) -> bool { matches!(self, Self::Restarting | Self::Uninstalling) }
+
+    pub fn prepare(&mut self) {
+        if !self.leaving() { *self = Self::Preparing; }
+    }
+
+    pub fn cancel(&mut self) {
+        if !self.leaving() { *self = Self::Running; }
+    }
+
+    pub fn take_wait(&mut self) -> Option<(Restart, PathBuf, Instant)> {
+        match std::mem::replace(self, Self::Preparing) {
+            Self::Waiting(cause, exe, deadline) => Some((cause, exe, deadline)),
+            other => {
+                *self = other;
+                None
+            }
+        }
+    }
+
+    pub fn deadline(&self) -> Option<Instant> {
+        if let Self::Waiting(_, _, deadline) = self { Some(*deadline) } else { None }
+    }
+}
 
 #[derive(Default)]
 pub struct Closing(std::collections::HashMap<u64, WindowState>);

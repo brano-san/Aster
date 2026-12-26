@@ -2,7 +2,7 @@ use super::*;
 
 impl<P: Platform> Handler<P> {
     pub(super) fn admit_restart(&mut self, cause: Restart) -> bool {
-        if self.restarting || self.installation_quit { return false; }
+        if self.phase.leaving() { return false; }
         match self.launches.pause() {
             Admission::Ready => true,
             Admission::Quit => { self.quit_for_installation(); false }
@@ -14,13 +14,13 @@ impl<P: Platform> Handler<P> {
     }
 
     pub(super) fn request_restart(&mut self, id: WindowId) {
-        if self.restart_preparing || !self.admit_restart(Restart::Settings(id)) { return; }
+        if !self.phase.running() || !self.admit_restart(Restart::Settings(id)) { return; }
         let path = self.config_path.clone();
         let expected = RestartSettings::from_config(&self.config);
         let access = self.config_access.clone();
         let events = self.store_events.clone();
         let revision = self.restart_revision.check();
-        self.restart_preparing = self.secrets.sync_config(move |_| {
+        let queued = self.secrets.sync_config(move |_| {
             let result = (|| {
                 let path = path.ok_or_else(|| aster_core::i18n::t("Config folder unavailable").to_owned())?;
                 let saved = with_access(&access, |guard| guard.load(&path)).map_err(|e| e.to_string())?;
@@ -32,15 +32,13 @@ impl<P: Platform> Handler<P> {
             events.post(StoreEvent::RestartReady(revision, id, result));
             None
         });
-        if !self.restart_preparing {
-            self.restart_error(Restart::Settings(id), aster_core::settings::restart_unsaved());
-        }
+        if queued { self.phase.prepare(); }
+        else { self.restart_error(Restart::Settings(id), aster_core::settings::restart_unsaved()); }
     }
 
     pub(super) fn restart_error(&mut self, cause: Restart, error: &str) {
         self.restart_revision.cancel();
-        self.restart_wait = None;
-        self.restart_preparing = false;
+        self.phase.cancel();
         self.launches.resume();
         self.waker.wake();
         let owner = cause.owner();
@@ -56,12 +54,11 @@ impl<P: Platform> Handler<P> {
 
     pub(super) fn prepare_restart_session(&mut self, cause: Restart, exe: PathBuf) {
         if !self.admit_restart(cause) { return; }
-        self.restart_preparing = true;
+        self.phase.prepare();
         self.drain_local_spawns();
-        self.restart_wait = None;
         if self.resuming_shells() {
             self.restart_revision.cancel();
-            self.restart_wait = Some((cause, exe, std::time::Instant::now() + std::time::Duration::from_secs(8)));
+            self.phase = Phase::Waiting(cause, exe, std::time::Instant::now() + std::time::Duration::from_secs(8));
             return;
         }
         if capturing() {
@@ -113,9 +110,8 @@ impl<P: Platform> Handler<P> {
     fn finish_restart(&mut self) {
         self.restart_revision.cancel();
         self.stop_forwarding();
-        self.restart_preparing = false;
         self.closing_session = true;
-        self.restarting = true;
+        self.phase = Phase::Restarting;
         self.waker.wake();
     }
 
@@ -144,7 +140,7 @@ impl<P: Platform> Handler<P> {
     }
 
     pub(super) fn checkpoint_session(&mut self) {
-        if !self.config.terminal.persistent_sessions || self.restarting || self.restart_preparing || self.closing_session
+        if !self.config.terminal.persistent_sessions || !self.phase.running() || self.closing_session
             || self.config_startup != ConfigStartup::Ready || capturing() || self.windows.is_empty() { return; }
         if self.checkpoint.is_none() {
             let Some(path) = self.session_destination.as_ref().and_then(|d| d.path()).map(std::path::Path::to_owned) else { return };

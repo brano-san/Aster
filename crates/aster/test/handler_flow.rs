@@ -129,9 +129,9 @@ fn restart_checks_the_settings_saves_the_session_and_closes_every_window() {
     let mut bench = Bench::new();
     let (first, second) = (bench.open(1), bench.open(2));
     bench.handler.effect(&first, Effect::Restart);
-    assert!(!bench.handler.restarting);
+    assert!(!bench.handler.phase.restarting());
     let limit = Instant::now() + Duration::from_secs(10);
-    while !bench.handler.restarting {
+    while !bench.handler.phase.restarting() {
         assert!(Instant::now() < limit);
         if bench.handler.extension_actions.is_empty() {
             let actions = &mut bench.handler.extension_actions;
@@ -157,7 +157,7 @@ fn restart_with_unsaved_settings_is_refused() {
     bench.handler.effect(&window, Effect::Restart);
     bench.finish_settings_work();
     bench.turn(&[&window]);
-    assert!(!bench.handler.restart_preparing && !bench.handler.restarting && !window.closed());
+    assert!(bench.handler.phase.running() && !window.closed());
     assert!(bench.handler.admit_restart(Restart::Settings(1)));
 }
 
@@ -168,7 +168,7 @@ fn a_tab_opened_after_the_restart_save_is_saved_again() {
     bench.handler.prepare_restart_session(Restart::Settings(1), crate::update::running_exe().unwrap());
     wait_for(|| bench.dir.join("session.json").exists());
     bench.handler.windows.get_mut(&1).unwrap().app.open_default_tab();
-    bench.settle(&[&window], |handler| handler.restarting);
+    bench.settle(&[&window], |handler| handler.phase.restarting());
     assert_eq!(bench.session().windows[0].tabs.len(), 2);
 }
 

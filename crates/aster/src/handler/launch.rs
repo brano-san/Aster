@@ -186,7 +186,7 @@ impl<P: Platform> Handler<P> {
         for message in queries {
             let target = self.request_target().and_then(|id| self.windows.get(&id));
             let query = serde_json::from_str::<Query>(&message.request);
-            if self.closing_session || self.installation_quit || self.restarting || self.restart_preparing {
+            if self.closing_session || !self.phase.running() {
                 continue;
             }
             let result = match query {
@@ -275,7 +275,7 @@ impl<P: Platform> Handler<P> {
             return;
         }
         self.drain_queries(Some(window));
-        if self.closing_session || self.installation_quit || self.restarting || self.restart_preparing { return; }
+        if self.closing_session || !self.phase.running() { return; }
         let incoming = std::mem::take(&mut self.launches.deferred);
         if self.config_startup == ConfigStartup::Prompt {
             for text in &incoming {
@@ -315,7 +315,7 @@ impl<P: Platform> Handler<P> {
             self.save_session();
         }
         self.closing_session = true;
-        self.installation_quit = true;
+        self.phase = Phase::Uninstalling;
         self.waker.wake();
     }
 

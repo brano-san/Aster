@@ -2,7 +2,7 @@ use super::*;
 
 impl<P: Platform> Handler<P> {
     pub(super) fn drain_store(&mut self) {
-        if self.restarting { return; }
+        if self.phase.restarting() { return; }
         let mut completed = None;
         for _ in 0..128 {
             let Ok(mut event) = self.store_rx.try_recv() else { break };
