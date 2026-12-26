@@ -13,16 +13,17 @@ struct Baseline {
     #[serde(default)]
     saved: Option<u64>,
     #[serde(default)]
-    sections: bool,
+    sections: Option<sync::Sections>,
 }
 
 fn target(prefs: &Preferences) -> String {
     digest(&serde_json::json!([prefs.backend, prefs.url, prefs.name, prefs.parts]).to_string())
 }
 
-fn automatic(remote: &Document, baseline: Option<&Baseline>, local_hash: &str, prefs: &Preferences) -> sync::Direction {
-    let Some(base) = baseline.filter(|b| b.target == target(prefs)) else { return sync::Direction::Conflict };
-    sync::decide(base.local != local_hash, remote.tag.is_none() || remote.tag != base.tag)
+fn automatic(remote: &Document, baseline: Option<&Baseline>, local_changed: bool, plan: &sync::Plan) -> sync::Direction {
+    if plan.settled() { return sync::Direction::Nothing; }
+    let Some(base) = baseline else { return sync::Direction::Conflict };
+    plan.direction(local_changed, remote.tag.is_none() || remote.tag != base.tag)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -31,7 +32,7 @@ struct Sent {
     local: String,
     target: String,
     #[serde(default)]
-    sections: bool,
+    sections: Option<sync::Sections>,
 }
 
 fn load<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<Option<T>>, Issue> {
@@ -104,7 +105,19 @@ pub fn perform<P: Platform>(path: &Path, access: &Mutex<crate::config_file::Conf
     exchange(path, access, machine, prefs, operation, request)
 }
 
-fn exchange(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machine: &str, prefs: &Preferences, operation: Operation, request: impl Fn(&str, Headers, &[u8]) -> Result<Response, Issue>) -> Result<Report, Issue> {
+pub(crate) fn exchange(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machine: &str, prefs: &Preferences, operation: Operation, request: impl Fn(&str, Headers, &[u8]) -> Result<Response, Issue>) -> Result<Report, Issue> {
+    let (report, unpublished) = pass(path, access, machine, prefs, operation, &request)?;
+    if !unpublished { return Ok(report); }
+    Ok(match pass(path, access, machine, prefs, Operation::Automatic, &request) {
+        Ok((next, _)) => crate::sync::followed(report, next),
+        Err(error) => {
+            tracing::warn!("sections kept during sync are not sent yet: {}", error.message());
+            report
+        }
+    })
+}
+
+fn pass(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machine: &str, prefs: &Preferences, operation: Operation, request: impl Fn(&str, Headers, &[u8]) -> Result<Response, Issue>) -> Result<(Report, bool), Issue> {
     let url = prefs.url.trim();
     let check = || crate::command_output::check().map_err(|_| Issue::Changed);
     let request = |method: &str, headers: Headers, body: &[u8]| {
@@ -124,14 +137,12 @@ fn exchange(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machi
     if operation == Operation::List {
         if let Some(d) = remote { sync::metadata(&d.text).map_err(Issue::Snapshot)?; }
         let synced = load::<Baseline>(&state_path).ok().flatten().flatten().filter(|base| base.target == target(prefs)).and_then(|base| base.saved);
-        return Ok(Report { synced, ..Default::default() });
+        return Ok((Report { synced, ..Default::default() }, false));
     }
     let (local, config) = crate::config_file::with_access(access, |guard| guard.load_sync(path))?;
     if !prefs.same_target(&config.sync) || operation == Operation::Automatic && !config.sync.automatic { return Err(Issue::Changed); }
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-    let snapshot = sync::extract_at(&local, &prefs.parts, machine, now).map_err(Issue::Snapshot)?;
-    let fingerprint = |text| sync::extract_at(text, &prefs.parts, "", 0).map(|s| digest(&s)).map_err(Issue::Snapshot);
-    let local_hash = fingerprint(&local)?;
+    let mark = |text: &str, sections: Option<&sync::Sections>| sync::extract_covered(text, &prefs.parts, sections).map(|text| digest(&text)).map_err(Issue::Snapshot);
     let sent_path = path.with_file_name(format!("sync-https-{}.pending.json", digest(url)));
     let state = load::<Baseline>(&state_path)?;
     let sent = load::<Sent>(&sent_path)?.flatten().filter(|sent| sent.target == target(prefs));
@@ -143,60 +154,59 @@ fn exchange(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machi
         save(&state_path, base)?;
     }
     let received = delivered.is_some();
-    let baseline = delivered.or(state.flatten());
-    let unlisted = baseline.as_ref().is_none_or(|base| !base.sections && base.target == target(prefs));
-    let kept = remote.as_ref().filter(|_| unlisted).map(|doc| sync::keep_new_sections(&local, &doc.text, &prefs.parts).map_err(Issue::Snapshot)).transpose()?;
-    let same = remote.as_ref().is_some_and(|doc| sync::same_snapshot(&doc.text, &snapshot));
-    let remote_tag = remote.as_ref().and_then(|d| d.tag.clone());
+    let stored = delivered.or(state.flatten());
+    let base = stored.as_ref().filter(|base| base.target == target(prefs));
+    let covered = base.map(|base| sync::covered_sections(&prefs.parts, base.sections.as_ref())).unwrap_or_default();
+    let origin = crate::sync::new_origin();
+    let plan = |remote: Option<&Document>| sync::Plan::new(&local, remote.map(|doc| doc.text.as_str()), &prefs.parts, &covered, &origin).map_err(Issue::Snapshot);
+    let upload = matches!(operation, Operation::Upload { .. } | Operation::KeepLocal(_));
+    let plan = plan(remote.as_ref()).or_else(|error| if upload { plan(None) } else { Err(error) })?;
+    let local_changed = base.map(|base| Ok::<_, Issue>(mark(&local, base.sections.as_ref())? != base.local)).transpose()?.unwrap_or(true);
+    let mut tag = remote.as_ref().and_then(|doc| doc.tag.clone());
     let direction = match &operation {
         Operation::Download(_) => sync::Direction::Download,
-        Operation::Upload { .. } if damaged && remote.is_some() && !same => sync::Direction::Conflict,
+        Operation::Upload { .. } if damaged && remote.is_some() && !plan.settled() => sync::Direction::Conflict,
         Operation::Upload { .. } | Operation::KeepLocal(_) => sync::Direction::Upload,
-        Operation::Automatic if same => sync::Direction::Nothing,
-        Operation::Automatic => match (&remote, &baseline) {
-            (None, _) => sync::Direction::Upload,
-            (Some(doc), Some(base)) if unlisted => {
-                let remote_changed = doc.tag.is_none() || doc.tag != base.tag;
-                let edited = digest(&sync::extract_unlisted(&local, &prefs.parts).map_err(Issue::Snapshot)?) != base.local;
-                sync::decide(edited || !remote_changed || kept.as_ref().is_some_and(|(_, clash)| *clash), remote_changed)
-            }
-            (Some(doc), base) => automatic(doc, base.as_ref(), &local_hash, prefs),
-        },
+        Operation::Automatic => remote.as_ref().map_or(sync::Direction::Upload, |doc| automatic(doc, base, local_changed, &plan)),
         _ => return Err(Issue::Changed),
     };
-    let mut tag = remote_tag;
-    let mut applied = false;
-    let merged = match direction {
+    let mut unpublished = false;
+    let (merged, sections) = match direction {
         sync::Direction::Conflict => return Err(Issue::HttpConflict(tag)),
         sync::Direction::Download => {
-            applied = true;
-            let source = kept.map(|(source, _)| source).or_else(|| remote.map(|doc| doc.text)).ok_or(Issue::Missing)?;
-            sync::merge(&local, &source, &prefs.parts).map_err(Issue::Snapshot)?
+            if remote.is_none() { return Err(Issue::Missing); }
+            unpublished = plan.unpublished && prefs.automatic;
+            (plan.taken, plan.agreed)
         }
         sync::Direction::Upload => {
             if remote.is_some() && tag.is_none() { return Err(Issue::StrongTag); }
             let expected = match &operation {
                 Operation::KeepLocal(value) => value.as_deref(),
-                _ => baseline.as_ref().and_then(|b| b.tag.as_deref()).or(tag.as_deref()),
+                Operation::Automatic if remote.is_some() => tag.as_deref(),
+                _ => stored.as_ref().and_then(|b| b.tag.as_deref()).or(tag.as_deref()),
             };
             check()?;
-            save(&sent_path, &Sent { text: digest(&snapshot), local: local_hash.clone(), target: target(prefs), sections: true })?;
+            let snapshot = plan.snapshot(&prefs.parts, machine, now).map_err(Issue::Snapshot)?;
+            let sections = plan.sent();
+            save(&sent_path, &Sent { text: digest(&snapshot), local: mark(&local, Some(&sections))?, target: target(prefs), sections: Some(sections) })?;
             tag = write(&request, &snapshot, expected)?;
-            local.clone()
+            (plan.kept, plan.announced)
         }
-        sync::Direction::Nothing if !received && baseline.as_ref().is_some_and(|b| b.local == local_hash && b.tag == tag && b.target == target(prefs)) => return Ok(Report { synced: baseline.and_then(|b| b.saved), ..Default::default() }),
-        sync::Direction::Nothing => local.clone(),
+        sync::Direction::Nothing if !received && !local_changed && base.is_some_and(|base| base.tag == tag && base.sections.as_ref() == Some(&plan.agreed)) =>
+            return Ok((Report { synced: base.and_then(|base| base.saved), ..Default::default() }, false)),
+        sync::Direction::Nothing => (plan.kept, plan.agreed),
     };
     check()?;
     crate::config_file::with_access(access, |guard| guard.save_sync(path, &local, &merged))?;
-    let state = Baseline { tag, local: fingerprint(&merged)?, target: target(prefs), saved: Some(now), sections: true };
+    let state = Baseline { tag, local: mark(&merged, Some(&sections))?, target: target(prefs), saved: Some(now), sections: Some(sections) };
     check()?;
     save(&state_path, &state)?;
     match std::fs::remove_file(&sent_path) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
         _ => {}
     }
-    Ok(Report { saved: Some(now), synced: Some(now), applied, ..Default::default() })
+    let applied = direction == sync::Direction::Download || merged != local;
+    Ok((Report { saved: Some(now), synced: Some(now), applied, ..Default::default() }, unpublished))
 }
 
 #[cfg(test)]

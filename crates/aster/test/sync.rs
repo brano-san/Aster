@@ -2,6 +2,9 @@ use super::*;
 use crate::prerequisite::prerequisite;
 use std::process::{Command, Stdio};
 
+#[path = "sync_model.rs"]
+mod model;
+
 pub(super) struct TempDir(pub(super) PathBuf);
 
 impl TempDir {
@@ -131,7 +134,7 @@ fn inactive_address_change_keeps_content_baseline() {
         let mut prefs = Preferences { backend, folder: "store".into(), repository: "repo".into(), ..Default::default() };
         let original = prefs.clone();
         let target = baseline_target(&prefs, "Shared");
-        let encode = |target| serde_json::to_string(&Baseline { target, local: 1, remote: Some(2), saved: None, sections: true }).unwrap();
+        let encode = |target| serde_json::to_string(&Baseline { target, local: 1, remote: Some(2), saved: None, sections: Some(Default::default()) }).unwrap();
         let legacy = encode(fingerprint((backend, "store", "repo", "Shared", &prefs.parts)));
         assert!(matching_baseline(&legacy, &prefs, "Shared", target).is_some());
         if backend == Backend::Folder { prefs.repository.clear(); } else { prefs.folder.clear(); }
@@ -162,7 +165,7 @@ fn unknown_baseline_never_overwrites_older_remote_snapshot() {
         let remote = sync::extract_at("[appearance]\nopacity = 0.8\n", &[Part::Appearance], "Laptop", 10).unwrap();
         store.write("Shared", &remote, true, "Laptop").unwrap();
         let target = baseline_target(&config.sync, "Shared") ^ 1;
-        let state = serde_json::to_string(&Baseline { target, local: 1, remote: None, saved: None, sections: true }).unwrap();
+        let state = serde_json::to_string(&Baseline { target, local: 1, remote: None, saved: None, sections: Some(Default::default()) }).unwrap();
         fs::write(dir.0.join("sync-state.json"), if invalid { "{" } else { &state }).unwrap();
         let report = perform(&path, &access, "Desk", &config.sync, Operation::Automatic).unwrap();
         assert!(report.applied && report.conflict.is_some());
@@ -989,9 +992,9 @@ fn the_first_pass_with_a_section_list_loses_nothing_on_either_machine() {
         config.snippets.insert("mine".into(), aster_core::config::Snippet { text: "text".into(), tags: Vec::new() });
         let text = config.to_text();
         fs::write(&path, &text).unwrap();
-        let old = sync::extract_unlisted(&text, &parts).unwrap();
+        let old = sync::extract_covered(&text, &parts, None).unwrap();
         store.write("Shared", &old, true, "Laptop").unwrap();
-        let base = Baseline { target: baseline_target(&config.sync, "Shared"), local: fingerprint(&old), remote: Some(fingerprint(&old)), saved: Some(3), sections: false };
+        let base = Baseline { target: baseline_target(&config.sync, "Shared"), local: fingerprint(&old), remote: Some(fingerprint(&old)), saved: Some(3), sections: None };
         write_baseline(&dir.0.join("sync-state.json"), &base).unwrap();
         if let Some(remote) = remote { store.write("Shared", &sync::extract_at(remote, &parts, "Laptop", 10).unwrap(), false, "Laptop").unwrap(); }
         let run = || perform(&path, &Mutex::new(crate::config_file::ConfigAccess::default()), "Desk", &config.sync, Operation::Automatic).unwrap();
@@ -999,7 +1002,8 @@ fn the_first_pass_with_a_section_list_loses_nothing_on_either_machine() {
         let saved = Config::parse(&fs::read_to_string(&path).unwrap()).unwrap();
         let shared = store.read("Shared").unwrap().unwrap();
         assert_eq!((report.applied, report.conflict.is_some()), (remote.is_some(), case == "same section"), "{case}");
-        if remote.is_some() { assert_eq!(saved.terminal.font_size, 20.0, "{case}"); } else { assert!(shared.contains("snippets")); }
+        if remote.is_some() { assert_eq!(saved.terminal.font_size, 20.0, "{case}"); }
+        assert!(shared.contains("[snippets.mine]"), "{case}");
         if let Some(copy) = &report.conflict { assert!(store.read(copy).unwrap().unwrap().contains("text = \"text\"")); }
         assert_eq!(saved.snippets["mine"].text, if case == "same section" { "theirs" } else { "text" }, "{case}");
         assert_eq!(run().saved, None, "{case}");
@@ -1007,7 +1011,7 @@ fn the_first_pass_with_a_section_list_loses_nothing_on_either_machine() {
 }
 
 #[test]
-fn a_chosen_snapshot_first_adds_new_sections_and_later_replaces_them() {
+fn a_chosen_snapshot_keeps_a_section_until_both_sides_have_agreed_on_it() {
     use aster_core::config::Config;
     use aster_core::sync::Part;
     let dir = TempDir::new();
@@ -1018,9 +1022,13 @@ fn a_chosen_snapshot_first_adds_new_sections_and_later_replaces_them() {
     }, ..Default::default() };
     config.snippets.insert("mine".into(), aster_core::config::Snippet { text: "text".into(), tags: Vec::new() });
     fs::write(&path, config.to_text()).unwrap();
-    store.write("Shared", &sync::extract_at("[terminal]\nfont-size = 20.0\n", &[Part::Terminal], "Laptop", 10).unwrap(), true, "Laptop").unwrap();
-    for kept in [true, false] {
-        perform(&path, &Mutex::new(crate::config_file::ConfigAccess::default()), "Desk", &config.sync, Operation::Download("Shared".into())).unwrap();
+    let remote = sync::extract_at("[terminal]\nfont-size = 20.0\n", &[Part::Terminal], "Laptop", 10).unwrap();
+    store.write("Shared", &remote, true, "Laptop").unwrap();
+    let run = |operation| perform(&path, &Mutex::new(crate::config_file::ConfigAccess::default()), "Desk", &config.sync, operation).unwrap();
+    for (upload, kept) in [(false, true), (false, true), (true, false)] {
+        if upload { run(Operation::Upload { name: "Shared".into(), new: false }); }
+        store.write("Shared", &remote, false, "Laptop").unwrap();
+        run(Operation::Download("Shared".into()));
         let saved = Config::parse(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!((saved.terminal.font_size, saved.snippets.contains_key("mine")), (20.0, kept));
     }

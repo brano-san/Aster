@@ -34,25 +34,6 @@ fn failed_token_clear_is_reported() {
 }
 
 #[test]
-fn automatic_parts_change_does_not_replace_remote() {
-    use sync::{Backend, Direction, Part};
-    let mut prefs = Preferences { backend: Backend::Https, url: "https://sync.example/config".into(),
-        parts: vec![Part::Profiles, Part::Appearance], ..Default::default() };
-    let remote = Document { text: String::new(), tag: Some("tag".into()) };
-    let baseline = Baseline { tag: remote.tag.clone(), local: "unchanged".into(), target: target(&prefs), saved: None, sections: true };
-    assert_eq!(automatic(&remote, Some(&baseline), "changed", &prefs), Direction::Upload);
-    prefs.automatic = true;
-    assert_eq!(automatic(&remote, Some(&baseline), "unchanged", &prefs), Direction::Nothing);
-    prefs.name = "another".into();
-    assert_eq!(automatic(&remote, Some(&baseline), "changed", &prefs), Direction::Conflict);
-    prefs.name.clear();
-    prefs.parts.remove(0);
-    assert_eq!(automatic(&remote, Some(&baseline), "changed", &prefs), Direction::Conflict);
-    let old: Baseline = serde_json::from_str(r#"{"local":"unchanged","tag":"tag"}"#).unwrap();
-    assert_eq!(automatic(&remote, Some(&old), "changed", &prefs), Direction::Conflict);
-}
-
-#[test]
 fn cancelled_https_upload_does_not_resume_when_target_returns() {
     use std::{rc::Rc, cell::Cell, time::Duration};
     let dir = crate::test_dir::TestDir::new("cancel-https");
@@ -117,6 +98,12 @@ impl Fixture {
         std::fs::write(self.config(), config.to_text()).unwrap();
     }
 
+    fn save_prefs(&self) {
+        let mut config = aster_core::config::Config::parse(&std::fs::read_to_string(self.config()).unwrap()).unwrap();
+        config.sync = self.prefs.clone();
+        std::fs::write(self.config(), config.to_text()).unwrap();
+    }
+
     fn local(&self) -> f32 {
         aster_core::config::Config::parse(&std::fs::read_to_string(self.config()).unwrap()).unwrap().appearance.opacity
     }
@@ -155,6 +142,31 @@ impl Fixture {
     }
 
     fn automatic(&self) -> Result<Report, Issue> { self.sync(Operation::Automatic, Answer::Normal) }
+}
+
+#[test]
+fn automatic_parts_change_does_not_replace_remote() {
+    for case in ["same target", "another name", "fewer parts", "no target in the state"] {
+        let mut fixture = Fixture::new("https-parts");
+        fixture.prefs.parts.push(sync::Part::Profiles);
+        fixture.save_prefs();
+        fixture.automatic().unwrap();
+        assert!(fixture.automatic().unwrap().saved.is_none());
+        match case {
+            "another name" => fixture.prefs.name = "Other".into(),
+            "fewer parts" => fixture.prefs.parts.truncate(1),
+            "no target in the state" => {
+                let base: Baseline = load(&fixture.state()).unwrap().unwrap().unwrap();
+                std::fs::write(fixture.state(), serde_json::json!({ "local": base.local, "tag": base.tag }).to_string()).unwrap();
+            }
+            _ => {}
+        }
+        fixture.save_prefs();
+        fixture.set_local(0.5);
+        let result = fixture.automatic();
+        if case == "same target" { result.unwrap(); } else { assert_eq!(result.err(), Some(Issue::HttpConflict(Some("\"1\"".into()))), "{case}"); }
+        assert_eq!((fixture.local(), fixture.remote()), (0.5, if case == "same target" { 0.5 } else { 0.4 }), "{case}");
+    }
 }
 
 #[test]
@@ -223,9 +235,9 @@ fn the_first_https_pass_with_a_section_list_asks_only_about_a_real_difference() 
         let mut config = aster_core::config::Config::parse(&std::fs::read_to_string(fixture.config()).unwrap()).unwrap();
         config.font.thicken = true;
         std::fs::write(fixture.config(), config.to_text()).unwrap();
-        let old = sync::extract_unlisted(&config.to_text(), &fixture.prefs.parts).unwrap();
+        let old = sync::extract_covered(&config.to_text(), &fixture.prefs.parts, None).unwrap();
         fixture.store(old.clone());
-        let base = Baseline { tag: Some("\"1\"".into()), local: digest(&old), target: target(&fixture.prefs), saved: Some(3), sections: false };
+        let base = Baseline { tag: Some("\"1\"".into()), local: digest(&old), target: target(&fixture.prefs), saved: Some(3), sections: None };
         save(&fixture.state(), &base).unwrap();
         if let Some(remote) = remote { fixture.store(sync::extract_at(remote, &fixture.prefs.parts, "Laptop", 7).unwrap()); }
         let result = fixture.automatic();

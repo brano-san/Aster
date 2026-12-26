@@ -203,7 +203,40 @@ machine = "desk"
 parts = ["shortcuts", "appearance", "profiles", "terminal"]
 saved = 9
 schema = 2
-sections = ["hotkeys", "key-tables", "macros", "appearance", "colors", "color-schemes", "window", "dock", "font", "profiles", "hidden-profiles", "builtin-profiles", "groups", "profile-defaults", "tab-rules", "tab-rules-override-profile", "terminal", "ssh", "panes", "mouse", "accessibility", "clipboard", "quick-select", "snippets", "highlights", "privacy", "logging", "notifications", "palette", "picker", "power", "extensions"]
+
+[sync.sections]
+hotkeys = ""
+key-tables = ""
+macros = ""
+appearance = ""
+colors = ""
+color-schemes = ""
+window = ""
+dock = ""
+font = ""
+profiles = ""
+hidden-profiles = ""
+builtin-profiles = ""
+groups = ""
+profile-defaults = ""
+tab-rules = ""
+tab-rules-override-profile = ""
+terminal = ""
+ssh = ""
+panes = ""
+mouse = ""
+accessibility = ""
+clipboard = ""
+quick-select = ""
+snippets = ""
+highlights = ""
+privacy = ""
+logging = ""
+notifications = ""
+palette = ""
+picker = ""
+power = ""
+extensions = ""
 
 [terminal]
 font-size = 15.0
@@ -230,7 +263,9 @@ fn a_snapshot_without_the_list_touches_only_the_sections_it_knew() {
     expected["terminal"].as_table_mut().unwrap().insert("font-size".into(), Value::Float(11.0));
     expected.remove("hotkeys");
     assert_eq!(merged, expected);
-    assert_eq!(keep_new_sections(RICH, old, &Part::ALL).unwrap(), (old.to_owned(), false));
+    let plan = Plan::new(RICH, Some(old), &Part::ALL, &covered_sections(&Part::ALL, None), "new").unwrap();
+    assert_eq!(toml::from_str::<Table>(&plan.taken).unwrap(), expected);
+    assert_eq!((plan.agreed.contains_key("snippets"), plan.agreed.contains_key("vault"), plan.unpublished), (false, false, true));
 }
 
 #[test]
@@ -247,13 +282,43 @@ fn a_full_snapshot_moves_everything_but_what_belongs_to_the_machine() {
 #[test]
 fn the_first_exchange_of_new_sections_keeps_what_only_one_side_has() {
     let remote = extract_at("[terminal]\nfont-size = 11.0\n[quick-select]\npatterns = ['x']\n[logging]\nmode = 'raw-bytes'\nfile-name = 'a.log'", &Part::DEFAULT, "laptop", 5).unwrap();
-    let (source, differs) = keep_new_sections(RICH, &remote, &Part::DEFAULT).unwrap();
-    assert!(!differs);
-    let merged: Table = toml::from_str(&merge(RICH, &source, &Part::DEFAULT).unwrap()).unwrap();
+    let covered = covered_sections(&Part::DEFAULT, None);
+    let plan = Plan::new(RICH, Some(&remote), &Part::DEFAULT, &covered, "new").unwrap();
+    assert_eq!((plan.direction(false, true), plan.direction(false, false), plan.direction(true, true)), (Direction::Download, Direction::Upload, Direction::Conflict));
+    assert_eq!(plan.adopted, ["quick-select"]);
+    assert!(!plan.agreed.contains_key("snippets") && plan.agreed.contains_key("logging"));
+    let merged: Table = toml::from_str(&plan.taken).unwrap();
     assert!(merged.contains_key("snippets") && merged.contains_key("macros") && merged.contains_key("quick-select"));
     assert!(!merged.contains_key("hotkeys"), "sections known before follow the snapshot as they did");
     let other = extract_at("[snippets.s]\ntext = 'other'", &Part::DEFAULT, "laptop", 5).unwrap();
-    assert!(keep_new_sections(RICH, &other, &Part::DEFAULT).unwrap().1);
+    assert_eq!(Plan::new(RICH, Some(&other), &Part::DEFAULT, &covered, "new").unwrap().direction(false, false), Direction::Conflict);
+}
+
+#[test]
+fn only_a_section_the_machine_knows_is_announced_as_empty() {
+    let local = "[snippets.s]\ntext = 't'\n[mouse]\n";
+    let announced = |remote: Option<&str>, covered: &[&str]| {
+        let covered = covered.iter().map(|&name| (name.to_owned(), "base".to_owned())).collect();
+        let snapshot = Plan::new(local, remote, &[Part::Terminal], &covered, "new").unwrap().snapshot(&[Part::Terminal], "desk", 3).unwrap();
+        let header = read_header(&toml::from_str(&snapshot).unwrap()).unwrap();
+        header.sections.unwrap().into_iter().map(|(name, origin)| format!("{name} {origin}")).collect::<Vec<_>>()
+    };
+    assert_eq!(announced(None, &[]), ["snippets new"]);
+    assert_eq!(announced(None, &["terminal", "power"]), ["power new", "snippets new", "terminal new"]);
+    let remote = "[sync]\nmachine = 'laptop'\nsaved = 5\nschema = 2\nsections = { ssh = 'other', logging = 'other' }\n[logging]\nfile-name = 'a.log'\n";
+    assert_eq!(announced(Some(remote), &["terminal"]), ["logging other", "snippets new", "ssh other", "terminal new"]);
+}
+
+#[test]
+fn a_section_sent_anew_by_another_machine_is_met_for_the_first_time() {
+    let direction = |base: &str, remote: &str, value: &str| {
+        let remote = format!("[sync]\nmachine = 'laptop'\nsaved = 5\nschema = 2\nsections = {{ snippets = '{remote}' }}\n{value}");
+        let covered = Sections::from([("snippets".into(), base.into())]);
+        Plan::new("[snippets.s]\ntext = 'mine'\n", Some(&remote), &[Part::Terminal], &covered, "new").unwrap().direction(false, true)
+    };
+    let theirs = "[snippets.s]\ntext = 'theirs'\n";
+    assert_eq!([direction("a", "a", theirs), direction("a", "a", ""), direction("", "a", "")], [Direction::Download; 3]);
+    assert_eq!((direction("a", "b", theirs), direction("a", "b", "")), (Direction::Conflict, Direction::Upload));
 }
 
 #[test]
