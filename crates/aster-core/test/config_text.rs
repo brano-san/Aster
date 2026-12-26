@@ -143,6 +143,12 @@ copy = ['F5']
 }
 
 #[test]
+fn a_comment_apart_moves_to_the_next_dotted_key() {
+    let source = "[mouse]\n# note\n\n# own\np = 1\nd.a.b = 1\ni = { x = 1 }\n";
+    assert_eq!(keep_comments(source, "[mouse]\ni = { x = 1 }\n[mouse.d.a]\nb = 1\n").unwrap(), "[mouse]\n# note\n\nd.a.b = 1\ni = { x = 1 }\n");
+}
+
+#[test]
 fn a_comment_apart_stays_when_a_dotted_key_or_a_table_with_parts_elsewhere_is_removed() {
     let kept = |source: &str, target: &str| keep_comments(source, target).unwrap().trim_start().to_owned();
     let dotted = kept("[mouse]\nwheel-lines = 7\n# spare = 2\n\n# own\na.b = 1\na.c.d = 2\n\n[hotkeys]\ncopy = ['F5']\n", "[mouse]\nwheel-lines = 7\n[hotkeys]\ncopy = ['F5']\n");

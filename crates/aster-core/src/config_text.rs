@@ -19,12 +19,9 @@ pub fn keep_comments(source: &str, text: &str) -> Option<String> {
 impl Detached {
     fn remove(&mut self, table: &mut dyn TableLike, position: isize, key: &str) {
         let own = table.key(key).map(|key| apart(key.leaf_decor())).unwrap_or_default();
-        let next = table.iter().skip_while(|(name, _)| *name != key).skip(1).find(|(_, item)| item.is_value()).map(|(name, _)| name.to_owned());
+        let next = table.iter().skip_while(|(name, _)| *name != key).skip(1).find(|(_, item)| item.is_value() || item.as_table().is_some_and(toml_edit::Table::is_dotted)).map(|(name, _)| name.to_owned());
         match table.remove(key) {
-            Some(Item::Value(_)) if !own.is_empty() => match next.and_then(|next| table.key_mut(&next)) {
-                Some(mut next) => prepend(next.leaf_decor_mut(), &own),
-                None => self.0.push((position, own)),
-            },
+            Some(Item::Value(_)) if !own.is_empty() => if !next.is_some_and(|next| lead(table, &next, &own)) { self.0.push((position, own)); },
             Some(item) => self.headers(&item, position),
             None => {}
         }
@@ -88,6 +85,14 @@ fn apart(decor: &Decor) -> String {
         if line.ends_with('\n') && line.trim().is_empty() { end = length; }
     }
     if text[..end].contains('#') { text[..end].to_owned() } else { String::new() }
+}
+
+fn lead(table: &mut dyn TableLike, key: &str, text: &str) -> bool {
+    if let Some(Item::Table(inner)) = table.get_mut(key) {
+        let first = inner.is_dotted().then(|| inner.iter().next().map(|(name, _)| name.to_owned())).flatten();
+        return first.is_some_and(|first| lead(inner, &first, text));
+    }
+    table.key_mut(key).map(|mut key| prepend(key.leaf_decor_mut(), text)).is_some()
 }
 
 fn joined(text: &str, rest: &str) -> String { format!("{text}{}", rest.strip_prefix('\n').unwrap_or(rest)) }
