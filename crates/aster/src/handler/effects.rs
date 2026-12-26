@@ -18,7 +18,8 @@ impl<P: Platform> Handler<P> {
                 break;
             }
             if self.windows.len() == 1 && !self.closing_session && effects.iter().any(|e| matches!(e, Effect::Close)) {
-                self.closing_session = self.save_session();
+                self.save_session();
+                self.closing_session = self.window_content.is_empty();
             }
             let mut accepted = false;
             for e in effects.drain(..) {

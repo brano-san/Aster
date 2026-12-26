@@ -57,12 +57,6 @@ impl Closing {
     pub fn snapshot(&mut self, id: u64, app: &aster_core::app::App) -> WindowState {
         self.0.remove(&id).unwrap_or_else(|| app.session_snapshot())
     }
-
-    pub fn return_to<'a>(mut self, apps: impl Iterator<Item = (u64, &'a mut aster_core::app::App)>) {
-        for (id, app) in apps {
-            if let Some(state) = self.0.remove(&id) { app.return_closing_snapshot(state); }
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -74,7 +68,7 @@ impl FinalSave {
     }
 
     pub fn for_restart(last: Option<&Self>, live: bool, pending: bool, state: impl FnOnce() -> SessionState) -> Option<Self> {
-        if !live && (last.is_some() || !pending) { return last.cloned(); }
+        if last.is_some() || !live && !pending { return last.cloned(); }
         Some(Self::capture(None, state))
     }
 

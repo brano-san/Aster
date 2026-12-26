@@ -24,12 +24,15 @@ struct Bench {
 }
 
 impl Bench {
-    fn new() -> Self {
+    fn new() -> Self { Self::start(false, None) }
+
+    fn start(locked: bool, session: Option<&str>) -> Self {
         let dir = TestDir::new("handler");
+        if let Some(text) = session { std::fs::write(dir.join("session.json"), text).unwrap(); }
         let shell = Shell::install();
         std::fs::write(dir.join("config.toml"), Config::default().to_text()).unwrap();
         let startup = crate::crash::ExtensionStartup::new(true, false);
-        let (handler, workers) = Handler::new(Some(dir.as_path()), Config::default(), Idle, false, false, startup, || {}).unwrap();
+        let (handler, workers) = Handler::new(Some(dir.as_path()), Config::default(), Idle, locked, false, startup, || {}).unwrap();
         Self { handler, _workers: Running(Some(workers)), shell, dir }
     }
 
@@ -73,9 +76,47 @@ impl Bench {
         }
     }
 
+    fn finish_saves(&self) {
+        let (done, wait) = crossbeam_channel::bounded(1);
+        assert!(self.handler.local_spawns.enqueue_save(move || { let _ = done.send(()); }));
+        wait.recv_timeout(Duration::from_secs(10)).unwrap();
+    }
+
+    fn lose_checkpoint_thread(&mut self) {
+        let (alive, lost) = crossbeam_channel::bounded::<()>(0);
+        let mut store = crate::session_store::Store::start(move |_| { let _ = &alive; std::panic::resume_unwind(Box::new(())) }, |_, _| {}).unwrap();
+        assert!(store.checkpoint(SessionState::default()));
+        assert!(lost.recv_timeout(Duration::from_secs(10)).is_err_and(|error| error.is_disconnected()));
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!store.checkpoint(SessionState { recent: vec!["local:a".into()], ..Default::default() }));
+        self.handler.checkpoint = Some(store);
+    }
+
+    fn app(&mut self, window: &Screen) -> &mut App { &mut self.handler.windows.get_mut(&window.id).unwrap().app }
+
+    fn close(&mut self, window: &Screen) {
+        self.app(window).run(aster_core::keymap::Action::CloseWindow);
+        self.handler.effects_ready(window);
+        assert!(window.closed());
+    }
+
+    fn saved_tabs(&self) -> Vec<usize> {
+        self.finish_saves();
+        self.session().windows.iter().map(|window| window.tabs.len()).collect()
+    }
+
     fn file(&self) -> String { std::fs::read_to_string(self.dir.join("config.toml")).unwrap() }
     fn saved_lines(&self) -> usize { Config::parse(&self.file()).unwrap().terminal.scrollback_lines }
     fn session(&self) -> SessionState { serde_json::from_str(&std::fs::read_to_string(self.dir.join("session.json")).unwrap()).unwrap() }
+}
+
+fn two_windows() -> String {
+    let mut bench = Bench::new();
+    let (first, second) = (bench.open(1), bench.open(2));
+    bench.app(&second).open_default_tab();
+    bench.handler.event(&first, Event::SessionEnding);
+    assert_eq!(bench.saved_tabs(), [1, 2]);
+    std::fs::read_to_string(bench.dir.join("session.json")).unwrap()
 }
 
 fn lines(count: usize) -> Config {
@@ -186,20 +227,131 @@ fn closing_the_last_window_saves_its_tabs_and_stops_its_shell() {
 }
 
 #[test]
-fn a_refused_final_save_is_repeated_when_the_window_is_gone() {
+fn closing_the_last_window_without_the_checkpoint_thread_saves_its_tabs_at_once() {
     let mut bench = Bench::new();
     let window = bench.open(1);
-    let mut store = crate::session_store::Store::start(|_| std::panic::resume_unwind(Box::new(())), |_, _| {}).unwrap();
-    store.checkpoint(SessionState::default());
-    let limit = Instant::now() + Duration::from_secs(10);
-    while store.full(&bench.handler.local_spawns, || {}) { assert!(Instant::now() < limit); }
-    bench.handler.checkpoint = Some(store);
-    bench.handler.windows.get_mut(&1).unwrap().app.run(aster_core::keymap::Action::CloseWindow);
-    bench.handler.effects_ready(&window);
-    assert!(window.closed() && bench.handler.retry_save && !bench.dir.join("session.json").exists());
+    bench.lose_checkpoint_thread();
+    bench.close(&window);
+    assert_eq!(bench.saved_tabs(), [1]);
     bench.handler.destroyed(&window);
-    wait_for(|| bench.dir.join("session.json").exists());
-    assert_eq!(bench.session().windows[0].tabs.len(), 1);
+    assert_eq!(bench.saved_tabs(), [1]);
+}
+
+#[test]
+fn a_session_that_ends_without_the_checkpoint_thread_is_saved_in_full() {
+    let mut bench = Bench::start(false, Some("{}"));
+    let (first, second) = (bench.open(1), bench.open(2));
+    bench.app(&second).open_default_tab();
+    bench.lose_checkpoint_thread();
+    for window in [&first, &second] { bench.handler.event(window, Event::SessionEnding); }
+    assert_eq!(bench.saved_tabs(), [1, 2]);
+    for window in [&first, &second] {
+        bench.handler.destroyed(window);
+        assert_eq!(bench.saved_tabs(), [1, 2]);
+    }
+}
+
+#[test]
+fn the_final_save_survives_the_loss_of_the_save_thread() {
+    let mut bench = Bench::start(false, Some("{}"));
+    let window = bench.open(1);
+    assert!(bench.handler.local_spawns.enqueue_save(|| std::panic::resume_unwind(Box::new(()))));
+    std::thread::sleep(Duration::from_millis(300));
+    bench.handler.event(&window, Event::SessionEnding);
+    bench.handler.destroyed(&window);
+    assert_eq!(bench.saved_tabs(), [1]);
+}
+
+#[test]
+fn a_quit_cancelled_without_the_checkpoint_thread_does_not_freeze_the_session() {
+    let mut bench = Bench::new();
+    let (first, second) = (bench.open(1), bench.open(2));
+    bench.lose_checkpoint_thread();
+    bench.handler.quitting(true);
+    bench.handler.quitting(false);
+    bench.close(&first);
+    bench.handler.destroyed(&first);
+    bench.app(&second).open_default_tab();
+    bench.close(&second);
+    bench.handler.destroyed(&second);
+    assert_eq!(bench.saved_tabs(), [2]);
+}
+
+#[test]
+fn nothing_replaces_the_session_between_the_close_of_the_last_window_and_its_end() {
+    for lost in [false, true] {
+        let mut bench = Bench::new();
+        let window = bench.open(1);
+        bench.handler.config.terminal.persistent_sessions = true;
+        if lost { bench.lose_checkpoint_thread(); }
+        bench.close(&window);
+        assert_eq!(bench.saved_tabs(), [1]);
+        bench.handler.checkpoint_session();
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(bench.saved_tabs(), [1]);
+        bench.handler.prepare_restart_session(Restart::Settings(1), crate::update::running_exe().unwrap());
+        assert_eq!(bench.saved_tabs(), [1]);
+        bench.handler.destroyed(&window);
+        assert_eq!(bench.saved_tabs(), [1]);
+    }
+}
+
+#[test]
+fn a_window_opened_while_the_last_one_closes_is_saved_when_it_closes() {
+    let mut bench = Bench::new();
+    let (first, second) = (bench.open(1), Screen::new(2));
+    bench.handler.config.terminal.persistent_sessions = true;
+    bench.handler.effect(&first, Effect::NewWindow);
+    bench.close(&first);
+    assert_eq!(bench.saved_tabs(), [1]);
+    bench.handler.checkpoint_session();
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(bench.saved_tabs(), [1]);
+    bench.handler.created_for(&second, false, Some(1));
+    bench.handler.destroyed(&first);
+    bench.app(&second).open_default_tab();
+    bench.close(&second);
+    bench.handler.destroyed(&second);
+    assert_eq!(bench.saved_tabs(), [2]);
+}
+
+#[test]
+fn a_restart_without_the_config_password_leaves_the_session_alone() {
+    let saved = two_windows();
+    for skip in [false, true] {
+        let mut bench = Bench::start(true, Some(&saved));
+        let window = bench.open(1);
+        if skip { bench.handler.effect(&window, Effect::CancelConfigUnlock); }
+        bench.handler.prepare_restart_session(Restart::Settings(1), crate::update::running_exe().unwrap());
+        bench.finish_saves();
+        assert_eq!(std::fs::read_to_string(bench.dir.join("session.json")).unwrap(), saved);
+    }
+}
+
+#[test]
+fn an_uninstall_without_the_checkpoint_thread_saves_every_window() {
+    let mut bench = Bench::new();
+    let (first, second) = (bench.open(1), bench.open(2));
+    bench.app(&second).open_default_tab();
+    bench.lose_checkpoint_thread();
+    bench.handler.quit_for_installation();
+    for window in [&first, &second] { bench.handler.destroyed(window); }
+    assert_eq!(bench.saved_tabs(), [1, 2]);
+}
+
+#[test]
+fn closing_without_the_config_password_leaves_the_session_alone() {
+    let saved = two_windows();
+    for skip in [false, true] {
+        let mut bench = Bench::start(true, Some(&saved));
+        let window = bench.open(1);
+        if skip { bench.handler.effect(&window, Effect::CancelConfigUnlock); }
+        bench.handler.checkpoint_session();
+        bench.handler.event(&window, Event::SessionEnding);
+        bench.handler.destroyed(&window);
+        bench.finish_saves();
+        assert_eq!(std::fs::read_to_string(bench.dir.join("session.json")).unwrap(), saved);
+    }
 }
 
 #[test]

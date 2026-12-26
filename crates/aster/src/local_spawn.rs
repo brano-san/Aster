@@ -272,12 +272,14 @@ impl LocalSpawns {
         self.closing.used.store(true, Ordering::Relaxed);
         let (ready, folders) = bounded(1);
         let _ = self.queue.send(Box::new(move || { let _ = ready.send(()); }));
-        if self.cleanup.send(Box::new(move || {
+        let job: Job = Box::new(move || {
             let _ = folders.recv_timeout(Duration::from_millis(200));
             save();
-        })).is_ok() { return true; }
-        tracing::error!("session save worker stopped");
-        false
+        });
+        let Err(failed) = self.cleanup.send(job) else { return true };
+        let queued = self.queue.send(failed.0).is_ok();
+        if !queued { tracing::error!("session save workers stopped"); }
+        queued
     }
 
     pub fn rollback(&self, spawned: Spawned, reattached: bool) {

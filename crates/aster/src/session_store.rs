@@ -256,7 +256,7 @@ impl Store {
         self.reported = false;
         let (ready, wait) = bounded(1);
         let (done, resume) = bounded::<()>(0);
-        if self.tx.send(Task::Barrier(ready, resume)).is_err() { return false; }
+        if self.tx.send(Task::Barrier(ready, resume)).is_err() { tracing::warn!("checkpoint worker stopped"); }
         jobs.enqueue_save(move || {
             let _ = wait.recv();
             save();

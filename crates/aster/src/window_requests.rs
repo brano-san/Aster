@@ -50,6 +50,8 @@ impl Requests {
         self.waiting.remove(&id)
     }
 
+    pub fn is_empty(&self) -> bool { self.waiting.is_empty() }
+
     pub fn saved(&self) -> impl Iterator<Item = &WindowState> {
         self.waiting.values().filter_map(|request| match &request.content {
             WindowContent::Restore(saved) => Some(saved.as_ref()),

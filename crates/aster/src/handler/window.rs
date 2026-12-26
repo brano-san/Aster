@@ -129,7 +129,7 @@ impl<P: Platform> WindowHandler<P::Windows> for Handler<P> {
             Ok(icon) => gfx.add_image(aster_core::settings::APPLICATION_ICON, icon.size[0], icon.size[1], icon.rgba),
             Err(error) => tracing::error!(%error, "Could not decode the application icon"),
         }
-        if self.windows.is_empty() { self.final_save = None; }
+        if self.windows.is_empty() || !self.closing_session { self.final_save = None; }
         self.windows.insert(window.id(), State { app, imports: crossbeam_channel::bounded(0), pastes: Default::default(), queued: VecDeque::new(), preview: None, flow, output: HashMap::new(), gfx, renderer: None, surface: Default::default(), activate_after_move: false, views: Default::default(), archive: Default::default(), quake: Default::default() });
         if let Some(message) = launch {
             let _ = message.reply.send(Ok(String::new()));
@@ -316,9 +316,6 @@ impl<P: Platform> WindowHandler<P::Windows> for Handler<P> {
         let keep = if self.phase.restarting() {
             self.restart_revision.take_confirmed(id)
         } else { Default::default() };
-        if self.retry_save {
-            self.save_session();
-        }
         let primary = self.windows.keys().min() == Some(&id);
         self.scans.close_window(id);
         self.history_jobs.close(id);

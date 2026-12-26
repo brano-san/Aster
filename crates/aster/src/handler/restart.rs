@@ -72,8 +72,10 @@ impl<P: Platform> Handler<P> {
         let Some(path) = destination.restart_path().map(std::path::Path::to_owned) else {
             return self.restart_error(cause, &destination.warning().unwrap_or_default());
         };
-        let save = crate::restart::FinalSave::for_restart(self.final_save.as_ref(), !self.windows.is_empty(),
-            !self.pending.is_empty() || self.window_content.saved().next().is_some(), || self.session_state(false));
+        let save = if self.config_startup == ConfigStartup::Ready {
+            crate::restart::FinalSave::for_restart(self.final_save.as_ref(), !self.windows.is_empty(),
+                !self.pending.is_empty() || self.window_content.saved().next().is_some(), || self.session_state(false))
+        } else { None };
         let revision = self.restart_revision.begin(Self::restart_layout(&self.windows, self.config.terminal.remember_closed_tabs));
         let events = self.store_events.clone();
         if !self.queue_session_save(move || {
@@ -140,7 +142,7 @@ impl<P: Platform> Handler<P> {
     }
 
     pub(super) fn checkpoint_session(&mut self) {
-        if !self.config.terminal.persistent_sessions || !self.phase.running() || self.closing_session
+        if !self.config.terminal.persistent_sessions || !self.phase.running() || self.closing_session || self.final_save.is_some()
             || self.config_startup != ConfigStartup::Ready || capturing() || self.windows.is_empty() { return; }
         if self.checkpoint.is_none() {
             let Some(path) = self.session_destination.as_ref().and_then(|d| d.path()).map(std::path::Path::to_owned) else { return };
@@ -161,10 +163,9 @@ impl<P: Platform> Handler<P> {
         }
     }
 
-    pub(super) fn save_session(&mut self) -> bool {
-        if capturing() || self.config_startup != ConfigStartup::Ready || self.windows.is_empty() { return true; }
-        let Some(path) = self.session_destination.as_ref().and_then(|d| d.path()).map(std::path::Path::to_owned) else { return true };
-        self.retry_save = false;
+    pub(super) fn save_session(&mut self) {
+        if capturing() || self.config_startup != ConfigStartup::Ready || self.windows.is_empty() { return; }
+        let Some(path) = self.session_destination.as_ref().and_then(|d| d.path()).map(std::path::Path::to_owned) else { return };
         let closing = if self.final_save.is_none() {
             crate::restart::Closing::take(self.windows.iter_mut().map(|(&id, s)| (id, &mut s.app)))
         } else { Default::default() };
@@ -174,16 +175,10 @@ impl<P: Platform> Handler<P> {
             if let Err(e) = save.commit(|state| crate::session_store::save(&path, state)) { tracing::warn!("{}: {e}", path.display()); }
         });
         self.session_save = Some(finished);
-        if !self.queue_session_save(save) {
-            closing.return_to(self.windows.iter_mut().map(|(&id, s)| (id, &mut s.app)));
-            self.checkpoint = None;
-            self.retry_save = true;
-            tracing::error!("final session save refused");
-            return false;
-        }
+        if !self.queue_session_save(save) { tracing::error!("final session save refused"); }
         let save = crate::restart::FinalSave::capture(self.final_save.as_ref(), || self.collect_session(false, closing));
         self.final_save = Some(save.clone());
-        ready.try_send(save).is_ok()
+        let _ = ready.try_send(save);
     }
 
     pub(super) fn request_update(&mut self, id: WindowId, request: aster_core::update::UpdateRequest) {
