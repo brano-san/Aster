@@ -103,3 +103,18 @@ fn hostile_input_stays_bounded() {
     for i in 0..500u32 { t.feed(format!("\x1b]1337;SetUserVar=k{i}=YWI=\x07").as_bytes()); }
     assert!(t.user_vars().len() <= 64);
 }
+
+#[test]
+fn image_in_the_input_line_moves_the_input_end() {
+    let before = [&b"\x1b]133;A\x1b\\"[..], b"1;hi\\", b"xyzebb", b"\x1b]133;B\x07"];
+    let after = [&b"abab\t"[..], b"\x1b]1337;File=inline=1:iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==\x07"];
+    let mut direct = plain(5, 4, 0);
+    let shared = crate::FairMutex::new(plain(5, 4, 0));
+    for bytes in before { direct.feed(bytes); Terminal::feed_shared(&shared, bytes, |_, _| {}); }
+    direct.resize(Size::new(7, 3));
+    shared.lock().resize(Size::new(7, 3));
+    for bytes in after { direct.feed(bytes); Terminal::feed_shared(&shared, bytes, |_, _| {}); }
+    direct.resize(Size::new(4, 5));
+    shared.lock().resize(Size::new(4, 5));
+    assert_eq!(direct.screen_text(), shared.lock().screen_text());
+}

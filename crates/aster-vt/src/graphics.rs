@@ -707,6 +707,7 @@ impl Terminal {
                     Some((job,result)) if terminal.graphics.cap > 0 && job.screen.is_none_or(|screen| terminal.image_screen() == screen)
                         && terminal.graphics.generation == job.generation && terminal.output_seq.wrapping_sub(job.seq) == terminal.publications.wrapping_sub(job.publications) => {
                         terminal.ordered_image(Command::Image((job,result)), saved, terminal.output_seq);
+                        terminal.marks.extend_input(&terminal.term);
                         terminal.bump();
                         return;
                     }
