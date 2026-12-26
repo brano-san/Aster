@@ -44,6 +44,8 @@ impl Worktree {
     pub fn split_target(&self) -> Option<PaneId> { self.request.split.map(|(_, pane)| pane) }
 }
 
+const LOGIN_WAIT: Duration = Duration::from_secs(30);
+
 impl crate::app::Pane {
     pub(crate) fn cancel_layout_commands(&mut self) {
         self.layout_commands.clear();
@@ -52,7 +54,7 @@ impl crate::app::Pane {
 
     pub(crate) fn layout_ready(&self) -> bool {
         !self.layout_commands.is_empty() && self.pending.is_none() && !self.ssh_connecting && self.exited.is_none()
-            && self.reconnect_at.is_none() && !self.disconnected && !self.login_running()
+            && self.reconnect_at.is_none() && !self.disconnected
     }
 
     fn login_running(&self) -> bool {
@@ -238,8 +240,11 @@ impl App {
             let prompt = t.prompt_serial() != 0;
             if !prompt && pane.profile.is_local() && pane.pid.is_none() { continue; }
             let integrated = pane.profile.shell_integration.unwrap_or(pane.profile.is_local() && self.config.terminal.shell_integration);
-            let wait = Duration::from_secs(if integrated { 10 } else { 1 });
-            if !prompt && now < *pane.layout_due.get_or_insert(now + wait) { continue; }
+            let login = pane.login_running();
+            let latest = now + if login { LOGIN_WAIT } else { Duration::from_secs(if integrated { 10 } else { 1 }) };
+            let due = pane.layout_due.map_or(latest, |due| due.min(latest));
+            pane.layout_due = Some(due);
+            if (login || !prompt) && now < due { continue; }
             if self.ssh_auth.contains_key(&id) || asks_for_secret(&t) {
                 pane.layout_due = Some(now + Duration::from_millis(250));
                 continue;

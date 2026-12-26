@@ -112,6 +112,18 @@ fn layout_commands_wait_for_the_end_of_the_login_script() {
 }
 
 #[test]
+fn layout_commands_are_sent_after_a_login_script_that_never_finishes() {
+    let (mut app, id, _login) = scripted_layout_pane();
+    let now = app.clock();
+    app.terminal(id).unwrap().lock().feed(b"\x1b]133;A\x07$ ");
+    for seconds in [0, 29] { app.start_layout_commands(now + Duration::from_secs(seconds)); }
+    assert_eq!(typed(&mut app), "");
+    app.start_layout_commands(now + Duration::from_secs(30));
+    assert_eq!(typed(&mut app), "build\r");
+    assert!(app.tab_toast.is_none());
+}
+
+#[test]
 fn typing_during_the_login_script_drops_the_layout_commands() {
     for (keys, kept) in [("\r", true), ("s", false)] {
         let (mut app, id, login) = scripted_layout_pane();
