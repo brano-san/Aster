@@ -35,11 +35,15 @@ enum Retry {
 }
 
 #[derive(Clone, Default)]
-pub struct SettingsBatch(std::sync::Arc<std::sync::Mutex<Option<Box<Config>>>>);
+pub struct SettingsBatch {
+    failed: std::sync::Arc<std::sync::Mutex<Option<Box<Config>>>>,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
 
 impl SettingsBatch {
     pub fn save(&self, access: &std::sync::Mutex<ConfigAccess>, path: &Path, config: &mut Config, sealed: &str, base: Config) -> io::Result<()> {
-        let mut failed = self.0.lock().unwrap();
+        let mut failed = self.failed.lock().unwrap();
+        if self.cancelled.load(std::sync::atomic::Ordering::Acquire) { return Err(io::ErrorKind::Interrupted.into()); }
         let result = with_access(access, |guard| guard.save_settings(path, config, sealed, Some(failed.as_deref().unwrap_or(&base))));
         if result.is_ok() { *failed = None; }
         else if failed.is_none() { *failed = Some(Box::new(base)); }
@@ -81,13 +85,18 @@ impl SettingsWrites {
         self.read_revision += 1;
         self.saving_raw = false;
         if !saved { return None; }
-        let refused = self.error.as_ref().and_then(|_| self.batch.as_ref()?.0.lock().unwrap().take().or_else(|| self.unsent.take()));
-        self.discard();
+        let refused = self.error.as_ref().and_then(|_| self.batch.as_ref()?.failed.lock().unwrap().take().or_else(|| self.unsent.take()));
+        self.reset();
         self.read = ConfigStatus::Valid;
         refused
     }
 
     pub fn discard(&mut self) {
+        if let Some(batch) = &self.batch { batch.cancelled.store(true, std::sync::atomic::Ordering::Release); }
+        self.reset();
+    }
+
+    fn reset(&mut self) {
         self.revision += 1;
         self.read_revision += 1;
         self.batch = None;

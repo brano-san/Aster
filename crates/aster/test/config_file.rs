@@ -696,3 +696,22 @@ fn a_repaired_file_and_a_refused_change_both_keep_their_snippets() {
     let kept = keep_refused_edits(&base, &edited, &raw).unwrap();
     assert_eq!(kept.snippets.keys().collect::<Vec<_>>(), ["disk", "mine"]);
 }
+
+#[test]
+fn a_change_given_up_before_its_turn_is_not_written() {
+    let dir = ConfigDir::new("give-up-queued");
+    let path = dir.file();
+    let access = std::sync::Mutex::new(ConfigAccess::default());
+    let source = "version = 2\n\n[terminal]\nfont-size = 13.0\n";
+    fs::write(&path, source).unwrap();
+    let base = with_access(&access, |guard| guard.load(&path)).unwrap();
+    let mut mine = base.clone();
+    mine.terminal.font_size = 31.0;
+    let mut writes = SettingsWrites::default();
+    let (first, second) = (writes.begin(), writes.begin());
+    writes.discard();
+    for queued in [first, second] { assert!(queued.save(&access, &path, &mut mine.clone(), "", base.clone()).is_err()); }
+    assert_eq!(fs::read_to_string(&path).unwrap(), source);
+    writes.begin().save(&access, &path, &mut mine, "", base).unwrap();
+    assert_eq!(with_access(&access, |guard| guard.load(&path)).unwrap().terminal.font_size, 31.0);
+}
