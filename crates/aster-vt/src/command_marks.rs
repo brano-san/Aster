@@ -498,7 +498,8 @@ impl Marks {
         } else {
             None
         };
-        if !self.positions_present() && selection.is_none() {
+        let cursor = if size.cols != term.columns() { self.wide_line_cursor(term) } else { None };
+        if !self.positions_present() && selection.is_none() && cursor.is_none() {
             resize_below_cursor(term, size);
             return;
         }
@@ -512,11 +513,25 @@ impl Marks {
             while self.pem.last_key_value().is_some_and(|(&row,_)| row > self.base) { self.pem.pop_last(); }
             self.retain_history(term.history_size(),size.rows);
         } else {
-            self.reflow_marks(term,size,selection);
+            self.reflow_marks(term,size,selection,cursor);
         }
     }
 
-    fn reflow_marks(&mut self, term: &mut Term<Listener>, size: Size, selection: Option<[Position;2]>) {
+    fn wide_line_cursor(&self, term: &Term<Listener>) -> Option<Position> {
+        let grid = term.grid();
+        let Point { line, column } = grid.cursor.point;
+        let end = column.0 + usize::from(grid.cursor.input_needs_wrap);
+        let mut row = line;
+        let mut before = (end + 1).min(term.columns());
+        while !grid[row][..Column(before)].iter().any(|cell| cell.flags.contains(Flags::WIDE_CHAR)) {
+            row -= 1;
+            if row < term.topmost_line() || !grid[row][term.last_column()].flags.contains(Flags::WRAPLINE) { return None; }
+            before = term.columns();
+        }
+        Some(Position { row: self.base + i64::from(line.0), column: end })
+    }
+
+    fn reflow_marks(&mut self, term: &mut Term<Listener>, size: Size, selection: Option<[Position;2]>, cursor: Option<Position>) {
         let mut cells = Vec::new();
         let points = self.prompts.iter().copied().chain(self.matches.values().copied()).chain(self.navigation).chain(self.input).chain(self.input_end).chain(self.right_prompt).chain(self.redraw_prompt)
             .chain(self.pem.keys().map(|&row| Position { row, column: 0 }))
@@ -524,7 +539,7 @@ impl Marks {
             .chain(self.running.as_ref().and_then(|running| running.input))
             .chain(self.commands.values().filter_map(|command| command.input))
             .chain(self.commands.values().flat_map(|command| [command.range.start, command.range.end]))
-            .chain(selection.into_iter().flatten());
+            .chain(selection.into_iter().flatten()).chain(cursor);
         let grid = term.grid_mut();
         let oldest = -(grid.history_size() as i32);
         let bottom = grid.screen_lines() as i32;
@@ -575,6 +590,10 @@ impl Marks {
                 grid[line][Column(col)].extra = original;
                 for &(_,old,after) in &cells[positions] {
                     anchors.insert(old, Position { row: self.base + i64::from(line.0), column: (col + after).min(size.cols) });
+                    if cursor == Some(old) && line.0 >= 0 && col + after <= size.cols {
+                        grid.cursor.input_needs_wrap = col + after == size.cols;
+                        grid.cursor.point = Point::new(line, Column((col + after).min(size.cols - 1)));
+                    }
                 }
             }
         }

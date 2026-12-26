@@ -1,5 +1,14 @@
 use super::*;
 
+fn all_lines(t: &Terminal) -> Vec<String> {
+    let (mut row, bottom) = t.buffer_lines();
+    let mut lines = Vec::new();
+    let mut text = String::new();
+    while row <= bottom { row = t.read_logical_text(row, &mut text); lines.push(text.trim_end().to_owned()); }
+    while lines.last().is_some_and(String::is_empty) { lines.pop(); }
+    lines
+}
+
 fn plain(cols: usize, rows: usize, scrollback: usize) -> Terminal {
     let mut t = Terminal::new(Size::new(cols, rows), Options { scrollback, ..Options::default() }, Arc::new(|_| {}));
     t.set_cell_pixels(8, 16);
@@ -72,6 +81,20 @@ fn command_search_ends_on_a_split_wide_character() {
 }
 
 #[test]
+fn shrinking_keeps_the_cursor_after_the_last_wide_character() {
+    let mut bad = Vec::new();
+    for text in ["eab界", "ab界界", "界界界", "a界b", "abcdefghijk"] { for (from, to) in (2..13).flat_map(|from| (2..13).map(move |to| (from, to))) {
+        let mut t = plain(from, 6, 100);
+        t.feed(text.as_bytes());
+        t.resize(Size::new(to, 6));
+        t.feed(b"Z");
+        let line = all_lines(&t).join("|");
+        if line != format!("{text}Z") { bad.push(format!("{text} {from} -> {to}: {line:?}")); }
+    } }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+#[test]
 fn chunked_image_survives_a_timed_publication_after_a_screen_clear() {
     let mut counts = Vec::new();
     for (held, clear) in [(false, true), (true, false), (true, true)] {
@@ -117,4 +140,24 @@ fn image_in_the_input_line_moves_the_input_end() {
     direct.resize(Size::new(4, 5));
     shared.lock().resize(Size::new(4, 5));
     assert_eq!(direct.screen_text(), shared.lock().screen_text());
+}
+
+#[test]
+fn a_resized_cursor_stays_on_its_cell_in_a_line_with_wide_characters() {
+    let mut bad = Vec::new();
+    for back in 0..8 { for spaces in [0, 2] { for (from, to) in (3..13).flat_map(|from| (3..13).map(move |to| (from, to))) {
+        let mut t = plain(from, 8, 100);
+        t.feed(&b"\r\n".repeat(7));
+        t.feed("a界b界cdef".as_bytes());
+        t.feed(&b"  "[..spaces]);
+        let under = |t: &Terminal| { let p = t.term.grid().cursor.point; (t.term.grid()[p].c, t.term.grid()[p].flags.contains(Flags::WIDE_CHAR)) };
+        let start = t.term.grid().cursor.point;
+        t.feed("\x08".repeat(back).as_bytes());
+        if t.term.grid().cursor.point.line != start.line || back == 0 { continue; }
+        let before = under(&t);
+        if before.0 == ' ' { continue; }
+        t.resize(Size::new(to, 8));
+        if under(&t) != before { bad.push(format!("{back} {spaces} {from} -> {to}: {before:?} {:?}", under(&t))); }
+    } } }
+    assert!(bad.is_empty(), "{bad:#?}");
 }
