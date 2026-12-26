@@ -379,10 +379,6 @@ impl App {
         self.closing.take()
     }
 
-    pub fn return_closing_snapshot(&mut self, state: WindowState) {
-        self.closing.get_or_insert(state);
-    }
-
     pub fn session_snapshot(&self) -> WindowState {
         self.closing.clone().unwrap_or_else(|| self.snapshot())
     }

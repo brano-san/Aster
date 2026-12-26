@@ -680,7 +680,7 @@ fn pending_closes_follow_workspace_names_and_deletion() {
 }
 
 #[test]
-fn closing_snapshot_moves_history_and_retries_without_copy() {
+fn closing_snapshot_moves_history_without_copy() {
     let (mut a, _) = app();
     a.config.terminal.remember_closed_tabs = true;
     a.config.terminal.undo_close_seconds = 30;
@@ -699,11 +699,8 @@ fn closing_snapshot_moves_history_and_retries_without_copy() {
     let buffer = storage(&initial);
     a.closing = Some(initial);
     assert_ne!(storage(&a.session_snapshot()), buffer);
-    let rejected = a.take_closing_snapshot().unwrap();
-    assert_eq!(storage(&rejected), buffer);
-    assert!(a.take_closing_snapshot().is_none());
-    a.return_closing_snapshot(rejected);
     assert_eq!(storage(&a.take_closing_snapshot().unwrap()), buffer);
+    assert!(a.take_closing_snapshot().is_none());
 }
 
 #[test]

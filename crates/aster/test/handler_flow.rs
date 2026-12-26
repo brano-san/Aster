@@ -82,7 +82,18 @@ impl Bench {
         wait.recv_timeout(Duration::from_secs(10)).unwrap();
     }
 
+    fn finish_checkpoints(&mut self) {
+        let (done, wait) = crossbeam_channel::bounded(1);
+        let done = move || { let _ = done.send(()); };
+        assert!(match &mut self.handler.checkpoint {
+            Some(store) => store.full(&self.handler.local_spawns, done),
+            None => self.handler.local_spawns.enqueue_save(done),
+        });
+        wait.recv_timeout(Duration::from_secs(10)).unwrap();
+    }
+
     fn lose_checkpoint_thread(&mut self) {
+        self.finish_checkpoints();
         let (alive, lost) = crossbeam_channel::bounded::<()>(0);
         let mut store = crate::session_store::Store::start(move |_| { let _ = &alive; std::panic::resume_unwind(Box::new(())) }, |_, _| {}).unwrap();
         assert!(store.checkpoint(SessionState::default()));
@@ -219,9 +230,9 @@ fn closing_the_last_window_saves_its_tabs_and_stops_its_shell() {
     let window = bench.open(1);
     bench.start_shell(&window);
     bench.handler.event(&window, Event::SessionEnding);
-    assert!(bench.handler.closing_session && window.closed());
+    assert!(!bench.handler.windows_open() && window.closed());
     bench.handler.destroyed(&window);
-    assert!(bench.handler.windows.is_empty() && bench.handler.sessions.is_empty() && !bench.handler.closing_session);
+    assert!(bench.handler.windows.is_empty() && bench.handler.sessions.is_empty() && !bench.handler.exiting);
     wait_for(|| bench.dir.join("session.json").exists() && bench.shell.alive() == 0);
     assert_eq!(bench.session().windows[0].tabs.len(), 1);
 }
@@ -326,6 +337,221 @@ fn a_restart_without_the_config_password_leaves_the_session_alone() {
         bench.finish_saves();
         assert_eq!(std::fs::read_to_string(bench.dir.join("session.json")).unwrap(), saved);
     }
+}
+
+#[test]
+fn windows_closed_at_once_are_all_saved() {
+    for persistent in [false, true] {
+        let mut bench = Bench::start(false, Some("{}"));
+        bench.handler.config.terminal.persistent_sessions = persistent;
+        let (first, second) = (bench.open(1), bench.open(2));
+        bench.app(&second).open_default_tab();
+        for window in [&first, &second] { bench.close(window); }
+        assert_eq!(bench.saved_tabs(), [1, 2]);
+        for window in [&first, &second] {
+            bench.handler.destroyed(window);
+            assert_eq!(bench.saved_tabs(), [1, 2]);
+        }
+    }
+}
+
+#[test]
+fn windows_closed_at_once_are_saved_when_the_first_is_gone_before_the_last_closes() {
+    let mut bench = Bench::new();
+    let windows = [1, 2, 3].map(|id| bench.open(id));
+    bench.close(&windows[0]);
+    bench.close(&windows[1]);
+    bench.handler.destroyed(&windows[0]);
+    bench.close(&windows[2]);
+    assert_eq!(bench.saved_tabs(), [1, 1, 1]);
+}
+
+#[test]
+fn the_first_checkpoint_follows_a_full_save_that_is_still_queued() {
+    let mut bench = Bench::new();
+    bench.handler.config.terminal.persistent_sessions = true;
+    let first = bench.open(1);
+    let (release, held) = crossbeam_channel::bounded::<()>(0);
+    assert!(bench.handler.local_spawns.enqueue_save(move || { let _ = held.recv(); }));
+    bench.close(&first);
+    let second = bench.open(2);
+    bench.app(&second).open_default_tab();
+    bench.handler.destroyed(&first);
+    std::thread::sleep(Duration::from_millis(200));
+    drop(release);
+    bench.finish_checkpoints();
+    assert_eq!(bench.saved_tabs(), [2]);
+}
+
+#[test]
+fn a_restart_during_the_exit_question_saves_what_was_opened_since() {
+    let mut bench = Bench::new();
+    let (first, second, third) = (bench.open(1), bench.open(2), Screen::new(3));
+    bench.handler.quitting(true);
+    assert_eq!(bench.saved_tabs(), [1, 1]);
+    bench.app(&second).open_default_tab();
+    bench.handler.effect(&second, Effect::NewWindow);
+    bench.handler.created_for(&third, false, Some(1));
+    bench.handler.prepare_restart_session(Restart::Settings(2), crate::update::running_exe().unwrap());
+    bench.settle(&[&first, &second, &third], |handler| handler.phase.restarting());
+    assert_eq!(bench.saved_tabs(), [1, 2, 1]);
+}
+
+#[test]
+fn tabs_opened_during_the_exit_question_are_saved_with_the_windows_closed_before() {
+    let mut bench = Bench::new();
+    let (first, second) = (bench.open(1), bench.open(2));
+    bench.handler.quitting(true);
+    bench.close(&first);
+    bench.handler.destroyed(&first);
+    bench.app(&second).open_default_tab();
+    bench.close(&second);
+    bench.handler.destroyed(&second);
+    assert_eq!(bench.saved_tabs(), [1, 2]);
+}
+
+#[derive(Default)]
+struct Expected {
+    open: std::collections::BTreeMap<WindowId, usize>,
+    closing: std::collections::BTreeSet<WindowId>,
+    together: std::collections::BTreeMap<WindowId, usize>,
+    exit: bool,
+    file: Vec<usize>,
+}
+
+impl Expected {
+    fn write(&mut self) {
+        let mut found = if self.exit || self.open.is_empty() { self.together.clone() } else { Default::default() };
+        found.extend(&self.open);
+        self.file = found.into_values().collect();
+    }
+
+    fn close(&mut self, id: WindowId) {
+        self.together.insert(id, self.open.remove(&id).unwrap());
+        self.closing.insert(id);
+        if self.open.is_empty() {
+            self.write();
+            self.together.clear();
+        }
+    }
+
+    fn settle(&mut self) {
+        self.exit &= !self.open.is_empty() || !self.closing.is_empty();
+        if !self.exit && self.closing.is_empty() { self.together.clear(); }
+    }
+}
+
+struct Dice(u64);
+
+impl Dice {
+    fn roll(&mut self, sides: usize) -> usize {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (self.0 >> 33) as usize % sides
+    }
+
+    fn pick<'a>(&mut self, ids: impl Iterator<Item = &'a WindowId>) -> Option<WindowId> {
+        let ids: Vec<_> = ids.copied().collect();
+        (!ids.is_empty()).then(|| ids[self.roll(ids.len())])
+    }
+}
+
+fn close_in_random_order(seed: u64) {
+    let mut dice = Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let mut bench = Bench::new();
+    let persistent = dice.roll(2) == 0;
+    bench.handler.config.terminal.persistent_sessions = persistent;
+    let mut windows: HashMap<WindowId, Screen> = HashMap::new();
+    let (mut model, mut lost, mut steps, mut last) = (Expected::default(), false, Vec::new(), false);
+    while !last && steps.len() < 30 {
+        let mut checkpoint = false;
+        match dice.roll(24) {
+            0..=4 if model.open.len() < 4 => {
+                let id = windows.len() as WindowId + 1;
+                windows.insert(id, bench.open(id));
+                model.open.insert(id, 1);
+                steps.push(format!("open {id}"));
+            }
+            5..=7 => if let Some(id) = dice.pick(model.open.keys()) {
+                bench.app(&windows[&id]).open_default_tab();
+                bench.handler.effects_ready(&windows[&id]);
+                *model.open.get_mut(&id).unwrap() += 1;
+                steps.push(format!("tab {id}"));
+            },
+            8..=11 => if let Some(id) = dice.pick(model.open.keys()) {
+                bench.close(&windows[&id]);
+                model.close(id);
+                steps.push(format!("close {id}"));
+            },
+            12 => while let Some(id) = dice.pick(model.open.keys()) {
+                bench.close(&windows[&id]);
+                model.close(id);
+                steps.push(format!("close all {id}"));
+            },
+            13..=16 => if let Some(id) = dice.pick(model.closing.iter()) {
+                bench.handler.destroyed(&windows[&id]);
+                model.closing.remove(&id);
+                model.settle();
+                checkpoint = true;
+                steps.push(format!("destroyed {id}"));
+            },
+            17 => if !model.open.is_empty() {
+                bench.handler.quitting(true);
+                if !std::mem::replace(&mut model.exit, true) { model.write(); }
+                steps.push("exit".into());
+            },
+            18 => {
+                bench.handler.quitting(false);
+                model.exit = false;
+                model.settle();
+                steps.push("cancel".into());
+            }
+            19 => {
+                bench.handler.checkpoint_session();
+                checkpoint = true;
+                steps.push("checkpoint".into());
+            }
+            20 => {
+                bench.lose_checkpoint_thread();
+                lost = true;
+                steps.push("lose the thread".into());
+            }
+            21 => if let Some(id) = dice.pick(model.open.keys()) {
+                bench.handler.event(&windows[&id], Event::SessionEnding);
+                while let Some(id) = dice.pick(model.open.keys()) { model.close(id); }
+                steps.push(format!("session ends {id}"));
+            },
+            22 if steps.len() > 8 => {
+                bench.handler.prepare_restart_session(Restart::Settings(1), crate::update::running_exe().unwrap());
+                let live: Vec<_> = model.open.keys().chain(&model.closing).map(|id| &windows[id]).collect();
+                bench.settle(&live, |handler| handler.phase.restarting());
+                if !model.open.is_empty() { model.write(); }
+                last = true;
+                steps.push("restart".into());
+            }
+            23 if steps.len() > 8 => {
+                bench.handler.quit_for_installation();
+                while let Some(id) = dice.pick(model.open.keys()) { model.close(id); }
+                last = true;
+                steps.push("uninstall".into());
+            }
+            _ => {}
+        }
+        if checkpoint && persistent && !model.open.is_empty() && !std::mem::take(&mut lost) { model.write(); }
+        if last {
+            for id in model.open.keys().chain(&model.closing) { bench.handler.destroyed(&windows[id]); }
+        }
+        if last || dice.roll(3) > 0 {
+            bench.finish_checkpoints();
+            let file = bench.dir.join("session.json");
+            let found = if file.exists() { bench.saved_tabs() } else { Vec::new() };
+            assert_eq!(found, model.file, "seed {seed}, persistent {persistent}: {steps:?}");
+        }
+    }
+}
+
+#[test]
+fn the_saved_session_matches_the_windows_closed_together_in_any_order() {
+    for seed in 1..=150 { close_in_random_order(seed); }
 }
 
 #[test]

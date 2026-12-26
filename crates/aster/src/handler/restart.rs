@@ -73,8 +73,8 @@ impl<P: Platform> Handler<P> {
             return self.restart_error(cause, &destination.warning().unwrap_or_default());
         };
         let save = if self.config_startup == ConfigStartup::Ready {
-            crate::restart::FinalSave::for_restart(self.final_save.as_ref(), !self.windows.is_empty(),
-                !self.pending.is_empty() || self.window_content.saved().next().is_some(), || self.session_state(false))
+            let pending = !self.pending.is_empty() || self.window_content.saved().next().is_some();
+            crate::restart::FinalSave::for_restart(self.final_save.clone().as_ref(), self.windows_open(), pending, || self.session_state(false))
         } else { None };
         let revision = self.restart_revision.begin(Self::restart_layout(&self.windows, self.config.terminal.remember_closed_tabs));
         let events = self.store_events.clone();
@@ -112,22 +112,42 @@ impl<P: Platform> Handler<P> {
     fn finish_restart(&mut self) {
         self.restart_revision.cancel();
         self.stop_forwarding();
-        self.closing_session = true;
         self.phase = Phase::Restarting;
         self.waker.wake();
     }
 
-    fn session_state(&self, checkpoint: bool) -> SessionState {
-        self.collect_session(checkpoint, Default::default())
+    pub(super) fn windows_open(&self) -> bool { self.windows.values().any(|state| !state.closing.started()) }
+
+    pub(super) fn begin_closing(&mut self, closes: impl Fn(WindowId) -> bool) {
+        let mut started = false;
+        for (&id, state) in &mut self.windows {
+            if closes(id) { started |= state.closing.begin(&mut state.app); }
+        }
+        if started && !self.windows_open() && !self.phase.leaving() { self.save_session(); }
     }
 
-    fn collect_session(&self, checkpoint: bool, mut closing: crate::restart::Closing) -> SessionState {
-        let mut ids: Vec<_> = self.windows.keys().copied().collect();
-        ids.sort_unstable();
-        let windows = ids.into_iter().map(|id| {
-            let app = &self.windows[&id].app;
-            if checkpoint { app.session_checkpoint() } else { closing.snapshot(id, app) }
-        }).chain(self.pending.iter().chain(self.window_content.saved()).cloned())
+    pub(super) fn forget_departed(&mut self) {
+        if self.exiting || self.windows.values().any(|state| state.closing.started()) { return; }
+        for (_, window) in std::mem::take(&mut self.departed) {
+            if self.windows_open() && self.config.terminal.remember_closed_tabs { self.retired.retain(window); }
+        }
+    }
+
+    fn session_state(&mut self, checkpoint: bool) -> SessionState {
+        let open = self.windows_open();
+        let mut windows = if !open { std::mem::take(&mut self.departed) } else if self.exiting { self.departed.clone() } else { Vec::new() };
+        for (&id, state) in &mut self.windows {
+            let window = if !state.closing.started() {
+                if checkpoint { state.app.session_checkpoint() } else { state.app.session_snapshot() }
+            } else if !open {
+                state.closing.take()
+            } else if self.exiting {
+                state.closing.snapshot()
+            } else { continue };
+            windows.push((id, window));
+        }
+        windows.sort_by_key(|(id, _)| *id);
+        let windows = windows.into_iter().map(|(_, window)| window).chain(self.pending.iter().chain(self.window_content.saved()).cloned())
             .chain((!checkpoint).then(|| self.retired.snapshot()).flatten());
         let windows = crate::session_store::saved_windows(windows, !checkpoint && self.config.terminal.remember_closed_tabs);
         SessionState { windows, recent: self.recent.clone(), recent_folders: self.recent_folders.clone() }
@@ -142,12 +162,18 @@ impl<P: Platform> Handler<P> {
     }
 
     pub(super) fn checkpoint_session(&mut self) {
-        if !self.config.terminal.persistent_sessions || !self.phase.running() || self.closing_session || self.final_save.is_some()
-            || self.config_startup != ConfigStartup::Ready || capturing() || self.windows.is_empty() { return; }
+        if !self.config.terminal.persistent_sessions || !self.phase.running()
+            || self.config_startup != ConfigStartup::Ready || capturing() || !self.windows_open() { return; }
         if self.checkpoint.is_none() {
             let Some(path) = self.session_destination.as_ref().and_then(|d| d.path()).map(std::path::Path::to_owned) else { return };
             let events = self.store_events.clone();
-            match crate::session_store::Store::start(move |state| crate::session_store::persist(&path, state),
+            let (saved, earlier) = crossbeam_channel::bounded::<()>(0);
+            self.local_spawns.enqueue_save(move || drop(saved));
+            let write = move |state: &SessionState| {
+                let _ = earlier.recv();
+                crate::session_store::persist(&path, state)
+            };
+            match crate::session_store::Store::start(write,
                 move |revision, error| events.post(StoreEvent::Checkpoint(revision, error))) {
                 Ok(store) => self.checkpoint = Some(store),
                 Err(error) => {
@@ -166,9 +192,6 @@ impl<P: Platform> Handler<P> {
     pub(super) fn save_session(&mut self) {
         if capturing() || self.config_startup != ConfigStartup::Ready || self.windows.is_empty() { return; }
         let Some(path) = self.session_destination.as_ref().and_then(|d| d.path()).map(std::path::Path::to_owned) else { return };
-        let closing = if self.final_save.is_none() {
-            crate::restart::Closing::take(self.windows.iter_mut().map(|(&id, s)| (id, &mut s.app)))
-        } else { Default::default() };
         let (ready, wait) = crossbeam_channel::bounded::<crate::restart::FinalSave>(1);
         let (save, finished) = crate::local_spawn::tracked(move || {
             let Ok(save) = wait.recv() else { return };
@@ -176,7 +199,7 @@ impl<P: Platform> Handler<P> {
         });
         self.session_save = Some(finished);
         if !self.queue_session_save(save) { tracing::error!("final session save refused"); }
-        let save = crate::restart::FinalSave::capture(self.final_save.as_ref(), || self.collect_session(false, closing));
+        let save = crate::restart::FinalSave::new(self.session_state(false));
         self.final_save = Some(save.clone());
         let _ = ready.try_send(save);
     }

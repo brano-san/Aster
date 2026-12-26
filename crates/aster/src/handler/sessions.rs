@@ -205,6 +205,7 @@ impl<P: Platform> Handler<P> {
     pub(super) fn move_window_pane(&mut self, from: WindowId, to: WindowId, pane: PaneId) -> bool {
         if from == to { return false; }
         let [Some(source), Some(target)] = self.windows.get_disjoint_mut([&from, &to]) else { return false };
+        if source.closing.started() || target.closing.started() { return false; }
         if !source.app.move_live_pane(pane, &mut target.app) { return false; }
         self.command_routes.moved(from, to);
         source.views.moved(&mut target.views, pane);

@@ -18,11 +18,10 @@ impl<P: Platform> WindowHandler<P::Windows> for Handler<P> {
     }
 
     fn quitting(&mut self, quitting: bool) {
-        if quitting && !self.closing_session {
-            self.save_session();
-        }
-        if !quitting && !self.windows.is_empty() { self.final_save = None; }
-        self.closing_session = quitting;
+        let asked = quitting && !self.exiting && self.windows_open();
+        self.exiting = quitting;
+        if asked { self.save_session(); }
+        self.forget_departed();
     }
 
     fn take_session_save(&mut self) -> Option<std::sync::mpsc::Receiver<()>> { self.session_save.take() }
@@ -129,8 +128,7 @@ impl<P: Platform> WindowHandler<P::Windows> for Handler<P> {
             Ok(icon) => gfx.add_image(aster_core::settings::APPLICATION_ICON, icon.size[0], icon.size[1], icon.rgba),
             Err(error) => tracing::error!(%error, "Could not decode the application icon"),
         }
-        if self.windows.is_empty() || !self.closing_session { self.final_save = None; }
-        self.windows.insert(window.id(), State { app, imports: crossbeam_channel::bounded(0), pastes: Default::default(), queued: VecDeque::new(), preview: None, flow, output: HashMap::new(), gfx, renderer: None, surface: Default::default(), activate_after_move: false, views: Default::default(), archive: Default::default(), quake: Default::default() });
+        self.windows.insert(window.id(), State { app, closing: Default::default(), imports: crossbeam_channel::bounded(0), pastes: Default::default(), queued: VecDeque::new(), preview: None, flow, output: HashMap::new(), gfx, renderer: None, surface: Default::default(), activate_after_move: false, views: Default::default(), archive: Default::default(), quake: Default::default() });
         if let Some(message) = launch {
             let _ = message.reply.send(Ok(String::new()));
         }
@@ -183,8 +181,7 @@ impl<P: Platform> WindowHandler<P::Windows> for Handler<P> {
         }
         if matches!(event, Event::SessionEnding) {
             self.stop_forwarding();
-            if !self.closing_session { self.save_session(); }
-            self.closing_session = true;
+            self.begin_closing(|_| true);
         }
         if let Some(s) = self.windows.get_mut(&window.id()) {
             if matches!(event, Event::Resized { .. }) {
@@ -316,15 +313,14 @@ impl<P: Platform> WindowHandler<P::Windows> for Handler<P> {
         let keep = if self.phase.restarting() {
             self.restart_revision.take_confirmed(id)
         } else { Default::default() };
+        if !self.phase.leaving() { self.begin_closing(|closing| closing == id); }
         let primary = self.windows.keys().min() == Some(&id);
         self.scans.close_window(id);
         self.history_jobs.close(id);
         self.search_requests.cancel(id);
         self.local_spawns.cancel_window(id, &keep);
         if let Some(mut s) = self.windows.remove(&id) {
-            if !self.windows.is_empty() && !self.phase.restarting() && self.config.terminal.remember_closed_tabs {
-                self.retired.retain(s.app.take_closing_snapshot().unwrap_or_else(|| s.app.session_snapshot()));
-            }
+            self.departed.push((id, s.closing.take()));
             s.app.close_all();
             for e in s.queued.into_iter().flat_map(|(effects, _)| effects).chain(s.app.take_effects()) {
                 if let Effect::Kill { pane, host_id } = e {
@@ -338,8 +334,9 @@ impl<P: Platform> WindowHandler<P::Windows> for Handler<P> {
         for pane in remaining { self.stop_session(id, pane, None, keep.contains(&pane)); }
         self.sync_sleep_guard();
         self.checkpoint_schedule = Default::default();
+        self.forget_departed();
         self.checkpoint_session();
-        if self.windows.is_empty() { self.closing_session = false; }
+        if self.windows.is_empty() { self.exiting = false; }
         else if primary && !self.phase.leaving() {
             self.window_prefs_dirty = true;
             self.waker.wake();

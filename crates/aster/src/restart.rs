@@ -47,29 +47,31 @@ impl Phase {
 }
 
 #[derive(Default)]
-pub struct Closing(std::collections::HashMap<u64, WindowState>);
+pub struct Closing(Option<WindowState>);
 
 impl Closing {
-    pub fn take<'a>(apps: impl Iterator<Item = (u64, &'a mut aster_core::app::App)>) -> Self {
-        Self(apps.filter_map(|(id, app)| app.take_closing_snapshot().map(|state| (id, state))).collect())
+    pub fn begin(&mut self, app: &mut aster_core::app::App) -> bool {
+        if self.started() { return false; }
+        self.0 = Some(app.take_closing_snapshot().unwrap_or_else(|| app.session_snapshot()));
+        true
     }
 
-    pub fn snapshot(&mut self, id: u64, app: &aster_core::app::App) -> WindowState {
-        self.0.remove(&id).unwrap_or_else(|| app.session_snapshot())
-    }
+    pub fn started(&self) -> bool { self.0.is_some() }
+
+    pub fn snapshot(&self) -> WindowState { self.0.clone().unwrap_or_default() }
+
+    pub fn take(&mut self) -> WindowState { self.0.as_mut().map(std::mem::take).unwrap_or_default() }
 }
 
 #[derive(Clone)]
 pub struct FinalSave(Arc<Mutex<Option<SessionState>>>);
 
 impl FinalSave {
-    pub fn capture(last: Option<&Self>, state: impl FnOnce() -> SessionState) -> Self {
-        last.cloned().unwrap_or_else(|| Self(Arc::new(Mutex::new(Some(state())))))
-    }
+    pub fn new(state: SessionState) -> Self { Self(Arc::new(Mutex::new(Some(state)))) }
 
-    pub fn for_restart(last: Option<&Self>, live: bool, pending: bool, state: impl FnOnce() -> SessionState) -> Option<Self> {
-        if last.is_some() || !live && !pending { return last.cloned(); }
-        Some(Self::capture(None, state))
+    pub fn for_restart(last: Option<&Self>, open: bool, pending: bool, state: impl FnOnce() -> SessionState) -> Option<Self> {
+        if !open && (last.is_some() || !pending) { return last.cloned(); }
+        Some(Self::new(state()))
     }
 
     pub fn commit(&self, write: impl FnOnce(&mut SessionState) -> io::Result<()>) -> io::Result<()> {

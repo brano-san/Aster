@@ -7,7 +7,7 @@ fn final_save_retries_after_queue_acceptance() {
     let (jobs, worker) = LocalSpawns::new().unwrap();
     let mut store = Store::start(|_| Ok(()), |_, _| {}).unwrap();
     let (events, order) = unbounded();
-    let save = crate::restart::FinalSave::capture(None, drag_state);
+    let save = crate::restart::FinalSave::new(drag_state());
     let writes = events.clone();
     assert!(store.full(&jobs, move || {
         save.commit(|state| {

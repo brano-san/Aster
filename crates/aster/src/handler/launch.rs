@@ -186,7 +186,7 @@ impl<P: Platform> Handler<P> {
         for message in queries {
             let target = self.request_target().and_then(|id| self.windows.get(&id));
             let query = serde_json::from_str::<Query>(&message.request);
-            if self.closing_session || !self.phase.running() {
+            if self.exit_started() || !self.phase.running() {
                 continue;
             }
             let result = match query {
@@ -275,7 +275,7 @@ impl<P: Platform> Handler<P> {
             return;
         }
         self.drain_queries(Some(window));
-        if self.closing_session || !self.phase.running() { return; }
+        if self.exit_started() || !self.phase.running() { return; }
         let incoming = std::mem::take(&mut self.launches.deferred);
         if self.config_startup == ConfigStartup::Prompt {
             for text in &incoming {
@@ -302,6 +302,8 @@ impl<P: Platform> Handler<P> {
         window.request_redraw();
     }
 
+    fn exit_started(&self) -> bool { self.exiting || !self.windows.is_empty() && !self.windows_open() }
+
     pub(super) fn stop_forwarding(&mut self) {
         self.queries = None;
         self.launches = LaunchQueue::default();
@@ -311,10 +313,7 @@ impl<P: Platform> Handler<P> {
 
     pub(super) fn quit_for_installation(&mut self) {
         self.stop_forwarding();
-        if !self.closing_session && !self.windows.is_empty() {
-            self.save_session();
-        }
-        self.closing_session = true;
+        self.begin_closing(|_| true);
         self.phase = Phase::Uninstalling;
         self.waker.wake();
     }

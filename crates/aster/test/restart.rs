@@ -13,7 +13,7 @@ fn two_windows_end_session() {
     let mut writes = Vec::new();
     let mut last = None;
     for count in [2, 1] {
-        let save = FinalSave::capture(last.as_ref(), || SessionState { windows: vec![window(); count], ..Default::default() });
+        let save = FinalSave::for_restart(last.as_ref(), false, true, || SessionState { windows: vec![window(); count], ..Default::default() }).unwrap();
         save.commit(|state| { writes.push(state.to_text()); Ok(()) }).unwrap();
         last = Some(save);
     }
@@ -24,7 +24,7 @@ fn two_windows_end_session() {
 #[test]
 fn restart_from_tray_preserves_last_window_snapshot() {
     for success in [true, false] {
-        let initial = FinalSave::capture(None, || SessionState { windows: vec![window()], ..Default::default() });
+        let initial = FinalSave::new(SessionState { windows: vec![window()], ..Default::default() });
         let mut text = None;
         let result = initial.commit(|state| {
             if !success { return Err(io::Error::other("write")); }
@@ -32,7 +32,7 @@ fn restart_from_tray_preserves_last_window_snapshot() {
             Ok(())
         });
         assert_eq!(result.is_ok(), success);
-        let tray = FinalSave::capture(Some(&initial), SessionState::default);
+        let tray = FinalSave::for_restart(Some(&initial), false, true, SessionState::default).unwrap();
         tray.commit(|state| { text = Some(state.to_text()); Ok(()) }).unwrap();
         assert_eq!(SessionState::parse(&text.unwrap()).unwrap().windows[0].tabs.len(), 2);
     }
@@ -62,7 +62,7 @@ fn restart_rechecks_layout_after_save() {
 #[test]
 fn tray_restart_after_failed_restore_keeps_both_windows() {
     for success in [true, false] {
-        let initial = FinalSave::capture(None, || SessionState { windows: vec![window(), window()], ..Default::default() });
+        let initial = FinalSave::new(SessionState { windows: vec![window(), window()], ..Default::default() });
         let mut writes = Vec::new();
         let _ = initial.commit(|state| {
             if !success { return Err(io::Error::other("write")); }
@@ -94,27 +94,21 @@ fn restart_detects_closed_history_without_layout_change() {
 
 #[test]
 fn closing_buffers_move_into_the_final_save() {
-    let mut apps = [7,3].map(|id| {
-        let mut app = App::new(Config::default(), vec![], true, None, Arc::new(|| {}));
-        let mut snapshot = window();
-        snapshot.tabs[0].title = Some("x".repeat(1 << 20));
-        let addr = snapshot.tabs[0].title.as_ref().unwrap().as_ptr();
-        app.return_closing_snapshot(snapshot);
-        (id, app, addr)
-    });
-    let (_, _, before) = crate::session_writer::allocations(|| {
-        for (_,app,addr) in &apps { assert_ne!(app.session_snapshot().tabs[0].title.as_ref().unwrap().as_ptr(), *addr); }
-    });
+    let name = "x".repeat(1 << 20);
+    let mut app = App::new(Config::default(), vec![Profile::new("local:a", &name, "a", &[])], true, None, Arc::new(|| {}));
+    app.open_default_tab();
+    app.run(aster_core::keymap::Action::CloseWindow);
+    let (mut copy, mut moved, mut closing) = (WindowState::default(), WindowState::default(), Closing::default());
+    let (_, _, before) = crate::session_writer::allocations(|| copy = app.session_snapshot());
     let (_, _, after) = crate::session_writer::allocations(|| {
-        let mut closing = Closing::take(apps.iter_mut().map(|(id, app,_)| (*id,app)));
-        for (id,app,addr) in &mut apps {
-            let state = closing.snapshot(*id, app);
-            assert_eq!(state.tabs[0].title.as_ref().unwrap().as_ptr(), *addr);
-            assert!(app.take_closing_snapshot().is_none());
-        }
+        assert!(closing.begin(&mut app));
+        moved = closing.take();
     });
     eprintln!("WIRE closing before={before} after={after}");
-    assert!(after < before / 10);
+    assert!(moved == copy && moved.tabs.len() == 1);
+    assert!(before > name.len() && after < before / 10);
+    assert!(app.take_closing_snapshot().is_none());
+    assert!(closing.started() && !closing.begin(&mut app) && closing.take() == WindowState::default());
 }
 
 #[test]
