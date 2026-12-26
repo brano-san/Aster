@@ -174,7 +174,7 @@ impl PemState {
             let line = without_escapes(line);
             let line = line.trim();
             if key_boundary(line, "-----END ") { return Self(Key::Assumed); }
-            if line.starts_with("-----END ") && !line.contains("PRIVATE KEY") { return Self::default(); }
+            if line.starts_with("-----END ") && line.ends_with("-----") && !line.contains("PRIVATE KEY") { return Self::default(); }
             if key_text(line) {
                 let mixed = line.bytes().any(|b| b.is_ascii_uppercase()) && line.bytes().any(|b| b.is_ascii_lowercase()) && line.bytes().any(|b| b.is_ascii_digit());
                 let length = if mixed { line.len() } else { 0 };

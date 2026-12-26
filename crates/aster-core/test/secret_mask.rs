@@ -897,3 +897,17 @@ fn a_state_under_the_lock_reads_a_bounded_part_of_long_lines() {
     let text = patterns.terminal_dump(&lines);
     assert!(CELLS.get() <= 6 * SCAN_CELLS && text.contains("word"), "{}", CELLS.get());
 }
+
+#[test]
+fn a_key_drawn_in_a_column_narrower_than_its_last_line_is_hidden() {
+    let mut shown = Vec::new();
+    for label in ["PRIVATE KEY", "OPENSSH PRIVATE KEY", "ENCRYPTED PRIVATE KEY"] { for width in 24..=29 {
+        let pieces = |line: String| line.as_bytes().chunks(width).map(|piece| String::from_utf8(piece.to_vec()).unwrap()).collect::<Vec<_>>();
+        let text = key_line(0, 64);
+        let body: Vec<String> = (0..5).flat_map(|i| pieces(text[i * 7..].to_owned() + &text[..i * 7])).collect();
+        let lines = [body.clone(), pieces(format!("-----END {label}-----"))].concat();
+        let drawn: String = lines.iter().enumerate().map(|(i, line)| format!("\x1b[{};41H{line}", i + 1)).collect();
+        if hidden_rows(80, 30, 0, &drawn)[..body.len()].iter().any(|(_, hidden)| !hidden) { shown.push((label, width)); }
+    } }
+    assert!(shown.is_empty(), "{shown:?}");
+}
