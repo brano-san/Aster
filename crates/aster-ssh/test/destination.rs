@@ -155,6 +155,17 @@ fn explicitly_blank_user_requests_a_login_instead_of_inheriting_one() {
 }
 
 #[test]
+fn identity_files_expand_their_tokens() {
+    let home = Path::new("/home/u");
+    let config = "Host box\n  HostName box.example\n  Port 2200\n  User ann\n  IdentityFile %d/.ssh/%r@%h-%p\n  IdentityFile ~/.ssh/%n-100%%-%z\n  IdentityFile vault:%h:digest\n";
+    let d = resolve_with("box", config);
+    assert_eq!(d.identities(home), [PathBuf::from("/home/u/.ssh/ann@box.example-2200"), home.join(".ssh/box-100%-%z"), PathBuf::from("vault:%h:digest")]);
+    let user = std::env::var(if cfg!(windows) { "USERNAME" } else { "USER" }).ok();
+    let d = resolve_with("box", "IdentityFile /keys/%u\n");
+    assert_eq!(d.identities(home), [PathBuf::from(format!("/keys/{}", user.as_deref().unwrap_or("%u")))]);
+}
+
+#[test]
 fn agent_forwarding_and_the_agent_socket_come_from_the_config() {
     let d = resolve_with("box", "Host box\n  ForwardAgent yes\n  IdentityAgent ~/.ssh/agent.sock\n");
     assert_eq!(d.forward_agent, Some(true));

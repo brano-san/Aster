@@ -1,5 +1,5 @@
 use crate::config;
-use aster_proto::ssh::{AlgorithmOptions, Algorithms, SshAuth, SshOptions, SshProxy};
+use aster_proto::ssh::{AlgorithmOptions, Algorithms, SshAuth, SshOptions, SshProxy, VAULT_IDENTITY_PREFIX};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -174,6 +174,25 @@ fn resolve_algorithms(profile: Option<&AlgorithmOptions>, config: AlgorithmOptio
     }
 }
 
+fn expand_tokens(template: &str, value: impl Fn(char) -> Option<Option<String>>) -> Option<String> {
+    let mut out = String::new();
+    let mut chars = template.chars();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('%') | None => out.push('%'),
+            Some(token) => match value(token) {
+                Some(text) => out.push_str(&text?),
+                None => out.extend(['%', token]),
+            },
+        }
+    }
+    Some(out)
+}
+
 fn proxy_argument(value: &str) -> Option<&str> {
     (!value.is_empty() && !value.starts_with('-') && value.chars().all(|c| c.is_alphanumeric() || ".-_:@+".contains(c))).then_some(value)
 }
@@ -205,29 +224,33 @@ impl Destination {
         env
     }
 
+    pub fn identities(&self, home: &Path) -> Vec<PathBuf> {
+        if !self.explicit_identities { return self.identity_files.clone(); }
+        let local_user = std::env::var(if cfg!(windows) { "USERNAME" } else { "USER" }).ok();
+        self.identity_files.iter().map(|path| {
+            let template = path.to_str().filter(|text| !text.starts_with(VAULT_IDENTITY_PREFIX));
+            let expanded = template.and_then(|text| expand_tokens(text, |token| Some(match token {
+                'd' => home.to_str().map(str::to_owned),
+                'h' => Some(self.host.clone()),
+                'n' => Some(self.name.clone()),
+                'p' => Some(self.port.to_string()),
+                'r' => Some(self.user.clone()),
+                'u' => Some(local_user.clone()?),
+                _ => return None,
+            })));
+            expanded.map_or_else(|| path.clone(), PathBuf::from)
+        }).collect()
+    }
+
     pub fn proxy_command_line(&self) -> Option<String> {
-        let template = self.proxy_command.as_ref()?;
-        let mut out = String::new();
-        let mut chars = template.chars();
-        while let Some(c) = chars.next() {
-            if c != '%' {
-                out.push(c);
-                continue;
-            }
-            match chars.next() {
-                Some('h') => out.push_str(proxy_argument(&self.host)?),
-                Some('p') => out.push_str(&self.port.to_string()),
-                Some('r') => out.push_str(proxy_argument(&self.user)?),
-                Some('n') => out.push_str(proxy_argument(&self.name)?),
-                Some('%') => out.push('%'),
-                Some(other) => {
-                    out.push('%');
-                    out.push(other);
-                }
-                None => out.push('%'),
-            }
-        }
-        Some(out)
+        let argument = |value| proxy_argument(value).map(str::to_owned);
+        expand_tokens(self.proxy_command.as_ref()?, |token| Some(match token {
+            'h' => argument(&self.host),
+            'n' => argument(&self.name),
+            'p' => Some(self.port.to_string()),
+            'r' => argument(&self.user),
+            _ => return None,
+        }))
     }
 }
 

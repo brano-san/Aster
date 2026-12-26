@@ -298,9 +298,134 @@ fn agent_keys_follow_the_identity_files() {
     assert!(agent_order(agent(), &[], true).is_empty());
     let dir = temp_ssh_dir();
     std::fs::write(dir.join("work"), CLIENT_KEY).unwrap();
-    assert!(public_identity(&dir.join("work")).is_none());
+    assert_eq!(public_identity(&dir.join("work")).unwrap().key_data(), listed.key_data());
+    std::fs::write(dir.join("broken"), "not a key").unwrap();
+    for name in ["broken", "missing"] { assert!(public_identity(&dir.join(name)).is_none()); }
     std::fs::write(dir.join("work.pub"), CLIENT_PUB).unwrap();
     for name in ["work", "work.pub"] { assert_eq!(public_identity(&dir.join(name)).unwrap().key_data(), listed.key_data()); }
+}
+
+fn agent_holding(keys: Vec<russh::keys::PrivateKey>) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    async fn answer(mut stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin, keys: Arc<Vec<russh::keys::PrivateKey>>) -> std::io::Result<()> {
+        use russh::keys::{signature::Signer, ssh_encoding::Encode};
+        fn string(out: &mut Vec<u8>, bytes: &[u8]) {
+            out.extend((bytes.len() as u32).to_be_bytes());
+            out.extend(bytes);
+        }
+        loop {
+            let mut request = vec![0; stream.read_u32().await? as usize];
+            stream.read_exact(&mut request).await?;
+            let mut reply = Vec::new();
+            if request[0] == 11 {
+                reply.push(12);
+                reply.extend((keys.len() as u32).to_be_bytes());
+                for key in keys.iter() {
+                    string(&mut reply, &key.public_key().to_bytes().unwrap());
+                    string(&mut reply, b"test");
+                }
+            } else {
+                let take = |at: usize| {
+                    let end = at + 4 + u32::from_be_bytes(request[at..at + 4].try_into().unwrap()) as usize;
+                    (&request[at + 4..end], end)
+                };
+                let (public, next) = take(1);
+                let key = keys.iter().find(|key| key.public_key().to_bytes().unwrap() == public).unwrap();
+                let signature: russh::keys::ssh_key::Signature = key.try_sign(take(next).0).unwrap();
+                reply.push(14);
+                string(&mut reply, &signature.encode_vec().unwrap());
+            }
+            stream.write_u32(reply.len() as u32).await?;
+            stream.write_all(&reply).await?;
+            stream.flush().await?;
+        }
+    }
+    let keys = Arc::new(keys);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async move {
+            #[cfg(windows)]
+            {
+                let path = format!(r"\\.\pipe\{}", temp_ssh_dir().file_name().unwrap().to_string_lossy());
+                let mut server = tokio::net::windows::named_pipe::ServerOptions::new().first_pipe_instance(true).create(&path).unwrap();
+                tx.send(path.clone()).unwrap();
+                loop {
+                    server.connect().await.unwrap();
+                    let next = tokio::net::windows::named_pipe::ServerOptions::new().create(&path).unwrap();
+                    let _ = answer(std::mem::replace(&mut server, next), keys.clone()).await;
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let path = temp_ssh_dir().join("agent.sock").display().to_string();
+                let listener = tokio::net::UnixListener::bind(&path).unwrap();
+                tx.send(path).unwrap();
+                loop { let _ = answer(listener.accept().await.unwrap().0, keys.clone()).await; }
+            }
+        });
+    });
+    rx.recv().unwrap()
+}
+
+#[test]
+fn identities_only_still_offers_the_agent_key_of_a_listed_identity() {
+    let (port, _server_port) = serve();
+    let decode = |text: &str, pass| russh::keys::decode_secret_key(text, pass).unwrap();
+    let agent = agent_holding(vec![decode(HOST_KEY, None), decode(CLIENT_KEY, Some("pw"))]);
+    let vault = |unlocked: bool| {
+        let store = Arc::new(crate::secrets::Memory::default());
+        if unlocked { crate::secrets::Secrets::set(store.as_ref(), "vault:test-key", CLIENT_KEY); }
+        store
+    };
+    let skipped = "Skipped 1 agent keys";
+    let all = "offering every agent key";
+    for (identity, unlocked, note) in [("%d/%r_127.0.0.1_key", false, skipped), ("vault:test-key", true, skipped), ("vault:test-key", false, all), ("%d/moved", false, all)] {
+        for auth in [SshAuth::Agent, SshAuth::Auto] {
+            let dir = temp_ssh_dir();
+            std::fs::write(dir.join("ann_127.0.0.1_key"), CLIENT_KEY).unwrap();
+            std::fs::write(dir.join("config"), format!("Host work\n  HostName 127.0.0.1\n  Port {port}\n  User ann\n  IdentityAgent {agent}\n  IdentitiesOnly yes\n  IdentityFile {identity}\n")).unwrap();
+            let mut req = request("work".into(), dir);
+            req.verify_host_keys = false;
+            req.use_agent = true;
+            req.profile.auth = Some(auth);
+            req.secrets = Some(vault(unlocked));
+            let mut pane = Pane { conn: start(req), seen: String::new() };
+            pane.wait_for("welcome");
+            assert!(pane.seen.contains(note), "{identity}: {}", pane.seen);
+            assert!(!pane.seen.contains("passphrase"), "{identity}: {}", pane.seen);
+        }
+    }
+}
+
+#[test]
+fn a_declined_vault_key_is_asked_for_once_per_login() {
+    #[derive(Default)]
+    struct Declined(std::sync::atomic::AtomicUsize);
+    impl crate::secrets::Secrets for Declined {
+        fn get(&self, _: &str) -> Option<String> { None }
+        fn set(&self, _: &str, _: &str) -> bool { false }
+        fn delete(&self, _: &str) {}
+        fn private_key(&self, _: &str) -> Option<String> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            None
+        }
+    }
+    let (port, _server_port) = serve();
+    let agent = agent_holding(vec![russh::keys::decode_secret_key(HOST_KEY, None).unwrap()]);
+    for (only, asked) in [("yes", 1), ("no", 1)] {
+        let dir = temp_ssh_dir();
+        std::fs::write(dir.join("config"), format!("Host work\n  HostName 127.0.0.1\n  Port {port}\n  User ann\n  IdentityAgent {agent}\n  IdentitiesOnly {only}\n  IdentityFile vault:test-key\n")).unwrap();
+        let store = Arc::new(Declined::default());
+        let mut req = request("work".into(), dir);
+        req.verify_host_keys = false;
+        req.use_agent = true;
+        req.secrets = Some(store.clone());
+        let mut pane = Pane { conn: start(req), seen: String::new() };
+        pane.wait_for("password: ");
+        assert!(pane.seen.contains("Agent identities: 1."));
+        assert_eq!(store.0.load(std::sync::atomic::Ordering::SeqCst), asked);
+    }
 }
 
 #[test]
@@ -1833,7 +1958,8 @@ fn nine_identity_reads_share_eight_file_permits() {
             let _ = held.recv();
         });
         waiting.await.unwrap();
-        let mut reads: Vec<_> = (0..9).map(|_| Box::pin(load_key(&key, &console, &req))).collect();
+        let mut vaults = vec![VaultKeys::new(); 9];
+        let mut reads: Vec<_> = vaults.iter_mut().map(|vault| Box::pin(load_key(&key, vault, &console, &req))).collect();
         for read in &mut reads {
             tokio::select! {
                 biased;

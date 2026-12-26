@@ -405,7 +405,7 @@ fn hop_key(dest: &Destination, req: &Request, factory: Option<ProxyFactory>) -> 
         host: dest.host.clone(), port: dest.port, user: dest.user.clone(),
         deferred_command, command: dest.proxy_command_line(), proxy_factory: factory.map(|f| f as usize), ssh_dir: req.ssh_dir.clone(),
         proxy: dest.proxy.clone().filter(|p| !matches!(p, SshProxy::Jump { .. })), auth: dest.auth,
-        identities: dest.identity_files.clone(), identities_only: dest.identities_only, agent: AgentSource::new(dest, req), use_agent: req.use_agent, verify_host_keys: req.verify_host_keys,
+        identities: dest.identities(&req.home), identities_only: dest.identities_only, agent: AgentSource::new(dest, req), use_agent: req.use_agent, verify_host_keys: req.verify_host_keys,
         forward_agent: forwards_agent(dest, req), forwards: dest.forwards.clone(), algorithms: dest.algorithms.clone(),
         keepalive_ms: dest.keepalive_ms, keepalive_count: dest.keepalive_count, ready_timeout_ms: dest.ready_timeout_ms, skip_banner: dest.skip_banner, x11: dest.x11,
     }
@@ -1357,9 +1357,10 @@ async fn authenticate(handle: &mut Handle<Client>, dest: &Destination, req: &Req
         _ => Some(HashAlg::Sha256),
     };
     let mut methods: Option<MethodSet> = None;
+    let mut identities = Identities { paths: dest.identities(&req.home), vault: HashMap::new() };
 
     if (dest.auth == SshAuth::Agent || (dest.auth == SshAuth::Auto && req.use_agent)) && allows(&methods, MethodKind::PublicKey) {
-        if let Some(r) = agent_auth(handle, dest, rsa, &AgentSource::new(dest, req), console).await {
+        if let Some(r) = agent_auth(handle, dest, rsa, &mut identities, req, console).await {
             if note(&r, &mut methods) {
                 return Ok(());
             }
@@ -1367,7 +1368,7 @@ async fn authenticate(handle: &mut Handle<Client>, dest: &Destination, req: &Req
     }
 
     if matches!(dest.auth, SshAuth::Auto | SshAuth::Key) && allows(&methods, MethodKind::PublicKey) {
-        for path in &dest.identity_files {
+        for path in &identities.paths {
             if !allows(&methods, MethodKind::PublicKey) { break; }
             if vault_identity(path).is_none() && !identity_file(path).await {
                 if dest.explicit_identities {
@@ -1376,7 +1377,7 @@ async fn authenticate(handle: &mut Handle<Client>, dest: &Destination, req: &Req
                 continue;
             }
             console.lock().await.note(&format!("Trying key {}.", path.display()));
-            let Some(key) = load_key(path, console, req).await else { continue };
+            let Some(key) = load_key(path, &mut identities.vault, console, req).await else { continue };
             let attempt = handle.authenticate_publickey(user.clone(), PrivateKeyWithHashAlg::new(Arc::new(key), rsa)).await?;
             if note(&attempt, &mut methods) {
                 return Ok(());
@@ -1440,10 +1441,24 @@ async fn identity_file(path: &std::path::Path) -> bool {
     crate::file_work::run(move || path.is_file()).await.unwrap_or(false)
 }
 
-async fn load_key(path: &std::path::Path, console: &Shared, req: &Request) -> Option<russh::keys::PrivateKey> {
+type VaultKeys = HashMap<String, Option<String>>;
+
+struct Identities {
+    paths: Vec<PathBuf>,
+    vault: VaultKeys,
+}
+
+async fn vault_key(id: &str, vault: &mut VaultKeys, req: &Request) -> Option<String> {
+    if let Some(key) = vault.get(id) { return key.clone(); }
+    let wanted = id.to_owned();
+    let key = with_secrets(req, move |store| store.private_key(&wanted)).await.flatten();
+    vault.insert(id.to_owned(), key.clone());
+    key
+}
+
+async fn load_key(path: &std::path::Path, vault: &mut VaultKeys, console: &Shared, req: &Request) -> Option<russh::keys::PrivateKey> {
     let encoded = if let Some(id) = vault_identity(path) {
-        let id = id.to_owned();
-        match with_secrets(req, move |store| store.private_key(&id)).await.flatten() {
+        match vault_key(id, vault, req).await {
             Some(key) => key,
             None => {
                 console.lock().await.warn("The vault key is unavailable. Unlock the vault and check the key reference.");
@@ -1583,7 +1598,8 @@ async fn local_agent(source: &AgentSource, _slot: crate::incoming::Slot) -> std:
     }
 }
 
-async fn agent_auth(handle: &mut Handle<Client>, dest: &Destination, rsa: Option<HashAlg>, source: &AgentSource, console: &Shared) -> Option<AuthResult> {
+async fn agent_auth(handle: &mut Handle<Client>, dest: &Destination, rsa: Option<HashAlg>, identities: &mut Identities, req: &Request, console: &Shared) -> Option<AuthResult> {
+    let source = AgentSource::new(dest, req);
     if source.path.as_deref() == Some("none") {
         return None;
     }
@@ -1591,14 +1607,14 @@ async fn agent_auth(handle: &mut Handle<Client>, dest: &Destination, rsa: Option
     {
         if let Some(path) = source.pipe_name() {
             if let Ok(agent) = AgentClient::connect_named_pipe(path).await {
-                if let Some(r) = try_agent(handle, dest, rsa, agent, console).await {
+                if let Some(r) = try_agent(handle, dest, rsa, agent, identities, req, console).await {
                     return Some(r);
                 }
             }
         }
         if source.pageant() {
             if let Ok(agent) = AgentClient::connect_pageant().await {
-                return try_agent(handle, dest, rsa, agent, console).await;
+                return try_agent(handle, dest, rsa, agent, identities, req, console).await;
             }
         }
         None
@@ -1609,14 +1625,16 @@ async fn agent_auth(handle: &mut Handle<Client>, dest: &Destination, rsa: Option
             Some(p) => AgentClient::connect_uds(p).await.ok()?,
             None => AgentClient::connect_env().await.ok()?,
         };
-        try_agent(handle, dest, rsa, agent, console).await
+        try_agent(handle, dest, rsa, agent, identities, req, console).await
     }
 }
 
 fn public_identity(path: &std::path::Path) -> Option<PublicKey> {
     let mut beside = path.as_os_str().to_owned();
     beside.push(".pub");
-    russh::keys::load_public_key(path).or_else(|_| russh::keys::load_public_key(beside)).ok()
+    russh::keys::load_public_key(path).ok()
+        .or_else(|| crate::secrets::public_half(&std::fs::read_to_string(path).ok()?))
+        .or_else(|| russh::keys::load_public_key(beside).ok())
 }
 
 fn agent_order(agent: Vec<PublicKey>, files: &[PublicKey], only: bool) -> Vec<PublicKey> {
@@ -1625,22 +1643,33 @@ fn agent_order(agent: Vec<PublicKey>, files: &[PublicKey], only: bool) -> Vec<Pu
     keys
 }
 
-async fn try_agent<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(handle: &mut Handle<Client>, dest: &Destination, rsa: Option<HashAlg>, mut agent: AgentClient<S>, console: &Shared) -> Option<AuthResult> {
-    let identities = match agent.request_identities().await {
+async fn try_agent<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(handle: &mut Handle<Client>, dest: &Destination, rsa: Option<HashAlg>, mut agent: AgentClient<S>, identities: &mut Identities, req: &Request, console: &Shared) -> Option<AuthResult> {
+    let held = match agent.request_identities().await {
         Ok(ids) => ids,
         Err(error) => {
             console.lock().await.warn(&format!("Cannot list agent identities: {error}"));
             return None;
         }
     };
-    console.lock().await.note(&format!("Agent identities: {}.", identities.len()));
-    let keys: Vec<_> = identities.into_iter().filter_map(|id| match id { AgentIdentity::PublicKey { key, .. } => Some(key), _ => None }).collect();
-    let paths = dest.identity_files.clone();
-    let files: Vec<_> = crate::file_work::run(move || paths.iter().filter(|path| vault_identity(path).is_none()).filter_map(|path| public_identity(path)).collect()).await.unwrap_or_default();
+    console.lock().await.note(&format!("Agent identities: {}.", held.len()));
+    let keys: Vec<_> = held.into_iter().filter_map(|id| match id { AgentIdentity::PublicKey { key, .. } => Some(key), _ => None }).collect();
+    let paths = identities.paths.clone();
+    let mut listed: Vec<_> = crate::file_work::run(move || paths.iter().map(|path| vault_identity(path).is_none().then(|| public_identity(path)).flatten()).collect()).await
+        .unwrap_or_else(|_| vec![None; identities.paths.len()]);
+    if dest.identities_only && !keys.is_empty() {
+        for (path, key) in identities.paths.iter().zip(&mut listed) {
+            let Some(id) = vault_identity(path) else { continue };
+            *key = vault_key(id, &mut identities.vault, req).await.and_then(|encoded| crate::secrets::public_half(&encoded));
+        }
+    }
+    let unknown: Vec<_> = identities.paths.iter().zip(&listed).filter(|(_, key)| key.is_none()).map(|(path, _)| path.display().to_string()).collect();
+    let listed: Vec<_> = listed.into_iter().flatten().collect();
     let offered = keys.len();
-    let keys = agent_order(keys, &files, dest.identities_only);
+    let keys = agent_order(keys, &listed, dest.identities_only && unknown.is_empty());
     if keys.len() < offered {
         console.lock().await.note(&format!("Skipped {} agent keys: IdentitiesOnly allows only the listed identity files.", offered - keys.len()));
+    } else if dest.identities_only && !unknown.is_empty() && keys.iter().any(|key| !listed.iter().any(|known| known.key_data() == key.key_data())) {
+        console.lock().await.note(&format!("IdentitiesOnly cannot be applied without the public key of {}: offering every agent key, the listed ones first.", unknown.join(", ")));
     }
     let mut last = None;
     for key in keys {

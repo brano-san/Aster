@@ -65,10 +65,14 @@ pub fn passphrase_key(path: &Path) -> String {
     format!("key:{}", path.display())
 }
 
-pub fn private_key_fingerprint(encoded: &str) -> Option<String> {
+pub(crate) fn public_half(encoded: &str) -> Option<PublicKey> {
     PrivateKey::from_openssh(encoded.trim()).ok()
         .or_else(|| russh::keys::decode_secret_key(encoded, None).ok())
-        .map(|key| key.public_key().fingerprint(HashAlg::Sha256).to_string())
+        .map(|key| key.public_key().clone())
+}
+
+pub fn private_key_fingerprint(encoded: &str) -> Option<String> {
+    public_half(encoded).map(|key| key.fingerprint(HashAlg::Sha256).to_string())
 }
 
 fn fingerprint_key(key: &PublicKey) -> String {
