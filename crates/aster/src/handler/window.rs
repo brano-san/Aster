@@ -73,50 +73,9 @@ impl<P: Platform> WindowHandler<P::Windows> for Handler<P> {
                 return StartState::Normal;
             }
         };
-        let home = P::home_dir().map(|p| p.to_string_lossy().into_owned());
         let flow = crate::session::OutputFlow::for_window(window.id(), self.waker.clone());
         text.set_font_waker(flow.wake.clone());
-        let mut app = App::new(self.config.clone(), self.profiles.clone(), window.is_dark_mode(), home, flow.wake.clone());
-        app.set_primary_selection_enabled(Win::<P>::USES_PRIMARY_SELECTION);
-        app.local_hms = P::local_hms;
-        app.offered_grants = self.offered_grants.clone();
-        if crate::safe_mode() {
-            app.notify_safe_mode();
-        }
-        app.share_window_ids(self.pane_ids.clone(), self.transfer_ids.clone());
-        app.set_extensions(self.installed_extensions.clone());
-        app.set_ssh_algorithm_catalog(aster_ssh::algorithm_catalog());
-        app.set_restart_baseline(self.restart_baseline.clone());
-        if let Some((monospace, all)) = &self.font_families {
-            app.set_font_families(monospace.clone(), all.clone());
-        }
-        let (w, h) = window.size();
-        app.set_viewport(w, h, window.scale());
-        app.set_ssh(self.sources.system_ssh.clone());
-        app.set_config_path(self.config_path.as_ref().map(|p| p.to_string_lossy().into_owned()));
-        if let Some(installed) = self.launcher_installed {
-            app.set_launcher_installed(installed);
-        }
-        app.set_start_menu_shortcut(self.start_menu_shortcut);
-        app.set_installation(self.installation);
-        app.set_tray_supported(P::TRAY_SUPPORTED);
-        app.set_default_terminal_state(self.default_terminal);
-        app.set_system_language(&P::ui_language());
-        app.warn_read_only_config();
-        app.set_config_status(self.writes.status());
-        app.vault_state(self.vault_view.clone());
-        app.set_sync_view(self.sync_view.clone());
-        app.set_config_encrypted(self.config.vault.encrypt_config || self.config_startup != ConfigStartup::Ready);
-        app.set_local_hostname(self.local_hostname.clone());
-        let folder_waker = self.waker.clone();
-        let copy_events = self.store_events.clone();
-        let owner = window.id();
-        window.set_clipboard_failure(Arc::new(move || copy_events.post(StoreEvent::ClipboardFailed(owner))));
-        app.set_clipboard_queue(window.clipboard_queue());
-        app.set_folder_queue(self.local_spawns.folder_queue(crate::process_folder::fresh::<P>, Arc::new(move || folder_waker.wake())));
-        install_close_probe(&mut app, Arc::new(P::probe_children));
-        app.set_can_elevate(P::can_elevate());
-        app.set_recent(self.recent.clone());
+        let mut app = self.new_app(window, flow.wake.clone());
         let first = self.windows.is_empty();
         let warn = first && self.geometry_window.is_none();
         if first { self.geometry_window = Some(window.id()); }
@@ -458,6 +417,52 @@ impl<P: Platform> Handler<P> {
 
     fn device(current: &mut Option<Device<P>>, software: bool) -> Result<&Device<P>, aster_platform::PlatformError> {
         crate::graphics_device::current(current, software, P::Renderer::device_lost, P::Renderer::device)
+    }
+
+    fn new_app(&self, window: &Win<P>, wake: aster_core::app::Wake) -> App {
+        let home = P::home_dir().map(|p| p.to_string_lossy().into_owned());
+        let mut app = App::new(self.config.clone(), self.profiles.clone(), window.is_dark_mode(), home, wake);
+        app.set_primary_selection_enabled(Win::<P>::USES_PRIMARY_SELECTION);
+        app.local_hms = P::local_hms;
+        app.offered_grants = self.offered_grants.clone();
+        if crate::safe_mode() {
+            app.notify_safe_mode();
+        }
+        app.share_window_ids(self.pane_ids.clone(), self.transfer_ids.clone());
+        app.set_extensions(self.installed_extensions.clone());
+        app.set_ssh_algorithm_catalog(aster_ssh::algorithm_catalog());
+        app.set_restart_baseline(self.restart_baseline.clone());
+        if let Some((monospace, all)) = &self.font_families {
+            app.set_font_families(monospace.clone(), all.clone());
+        }
+        let (w, h) = window.size();
+        app.set_viewport(w, h, window.scale());
+        app.set_ssh(self.sources.system_ssh.clone());
+        app.set_config_path(self.config_path.as_ref().map(|p| p.to_string_lossy().into_owned()));
+        if let Some(installed) = self.launcher_installed {
+            app.set_launcher_installed(installed);
+        }
+        app.set_start_menu_shortcut(self.start_menu_shortcut);
+        app.set_installation(self.installation);
+        app.set_tray_supported(P::TRAY_SUPPORTED);
+        app.set_default_terminal_state(self.default_terminal);
+        app.set_system_language(&P::ui_language());
+        app.warn_read_only_config();
+        app.set_config_status(self.writes.status());
+        app.vault_state(self.vault_view.clone());
+        app.set_sync_view(self.sync_view.clone());
+        app.set_config_encrypted(self.config.vault.encrypt_config || self.config_startup != ConfigStartup::Ready);
+        app.set_local_hostname(self.local_hostname.clone());
+        let folder_waker = self.waker.clone();
+        let copy_events = self.store_events.clone();
+        let owner = window.id();
+        window.set_clipboard_failure(Arc::new(move || copy_events.post(StoreEvent::ClipboardFailed(owner))));
+        app.set_clipboard_queue(window.clipboard_queue());
+        app.set_folder_queue(self.local_spawns.folder_queue(crate::process_folder::fresh::<P>, Arc::new(move || folder_waker.wake())));
+        install_close_probe(&mut app, Arc::new(P::probe_children));
+        app.set_can_elevate(P::can_elevate());
+        app.set_recent(self.recent.clone());
+        app
     }
 
     pub(super) fn sync_sleep_guard(&mut self) {
