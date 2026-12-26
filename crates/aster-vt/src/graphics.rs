@@ -211,18 +211,23 @@ impl Graphics {
         self.prune();
     }
 
-    pub(crate) fn anchor_resize(&self, marks: &mut crate::command_marks::Marks) {
-        for (index, p) in self.screens[0].placements.iter().enumerate() { marks.anchor_match((1 << 63) | index as u64,p.row); }
+    pub(crate) fn anchor_resize(&self, marks: &mut crate::command_marks::Marks, history: usize) -> Vec<i32> {
+        self.screens[0].placements.iter().enumerate().map(|(index, p)| {
+            let row = p.row.max(-(history as i32));
+            marks.anchor_match((1 << 63) | index as u64,row);
+            row - p.row
+        }).collect()
     }
 
-    pub(crate) fn finish_resize(&mut self, marks: &mut crate::command_marks::Marks, rows: usize) {
+    pub(crate) fn finish_resize(&mut self, marks: &mut crate::command_marks::Marks, rows: usize, hidden: &[i32]) {
         let mut index = 0u64;
         self.screens[0].edit().retain_mut(|p| {
             let id = (1 << 63) | index;
+            let above = hidden[index as usize];
             index += 1;
             let row = marks.match_row(id);
             marks.remove_match(id);
-            if let Some(row) = row { p.row = row; true } else { false }
+            if let Some(row) = row { p.row = row - above; true } else { false }
         });
         self.screens[1].edit().retain(|p| p.row < rows as i32);
         self.prune();

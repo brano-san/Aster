@@ -937,7 +937,7 @@ impl Terminal {
             let bound = (self.history() + self.size.rows).saturating_mul(self.size.cols.div_ceil(size.cols) + 1);
             self.term.grid_mut().update_history(bound.max(self.options.scrollback));
         }
-        self.graphics.anchor_resize(&mut self.marks);
+        let hidden = self.graphics.anchor_resize(&mut self.marks, self.term.history_size());
         let reflowed = size.cols != self.size.cols;
         self.size = size;
         self.marks.resize(&mut self.term, size, self.selection_from_buffer_match);
@@ -951,7 +951,7 @@ impl Terminal {
             self.term.grid_mut().update_history(self.options.scrollback);
             self.marks.retain_history(self.history(), size.rows);
         }
-        self.graphics.finish_resize(&mut self.marks,size.rows);
+        self.graphics.finish_resize(&mut self.marks,size.rows,&hidden);
     }
 
     pub fn set_cell_pixels(&mut self, w: u16, h: u16) {

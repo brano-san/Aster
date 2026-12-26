@@ -8,6 +8,17 @@ fn plain(cols: usize, rows: usize, scrollback: usize) -> Terminal {
 }
 
 #[test]
+fn image_above_a_cleared_history_survives_a_resize() {
+    let mut t = plain(20, 6, 100);
+    t.feed(b"\x1b_Ga=T,f=24,s=1,v=1,i=1,c=2,r=5;AQID\x1b\\\r\n\r\n\r\n\r\n");
+    t.feed(b"\x1b[3J");
+    let cleared = t.visible_images().map(|p| p.row).collect::<Vec<_>>();
+    t.resize(Size::new(20, 7));
+    let taller = t.visible_images().map(|p| p.row).collect::<Vec<_>>();
+    assert_eq!(cleared.len(), taller.len());
+}
+
+#[test]
 fn timed_publication_changes_the_buffer_version() {
     let mut t = plain(20, 6, 100);
     t.feed(b"old\x1b[?2026h\rnew");
