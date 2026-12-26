@@ -717,6 +717,34 @@ fn a_change_given_up_before_its_turn_is_not_written() {
 }
 
 #[test]
+fn a_change_given_up_while_it_waits_for_the_file_is_not_written() {
+    let dir = ConfigDir::new("give-up-waiting");
+    let path = dir.file();
+    let access = std::sync::Mutex::new(ConfigAccess::default());
+    let source = "version = 2\n\n[terminal]\nfont-size = 13.0\n";
+    fs::write(&path, source).unwrap();
+    let base = with_access(&access, |guard| guard.load(&path)).unwrap();
+    for busy_file in [false, true] {
+        let mut writes = SettingsWrites::default();
+        let queued = writes.begin();
+        let guard = (!busy_file).then(|| access.lock().unwrap());
+        let lock = busy_file.then(|| lock_config(&path).unwrap());
+        std::thread::scope(|scope| {
+            let save = scope.spawn(|| {
+                let mut mine = base.clone();
+                mine.terminal.font_size = 31.0;
+                queued.save(&access, &path, &mut mine, "", base.clone())
+            });
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            writes.discard();
+            drop((guard, lock));
+            assert_eq!(save.join().unwrap().unwrap_err().kind(), io::ErrorKind::Interrupted);
+        });
+        assert_eq!(fs::read_to_string(&path).unwrap(), source, "file lock {busy_file}");
+    }
+}
+
+#[test]
 fn a_file_without_comments_keeps_its_order() {
     let dir = ConfigDir::new("order");
     let path = dir.file();

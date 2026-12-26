@@ -43,8 +43,10 @@ pub struct SettingsBatch {
 impl SettingsBatch {
     pub fn save(&self, access: &std::sync::Mutex<ConfigAccess>, path: &Path, config: &mut Config, sealed: &str, base: Config) -> io::Result<()> {
         let mut failed = self.failed.lock().unwrap();
-        if self.cancelled.load(std::sync::atomic::Ordering::Acquire) { return Err(io::ErrorKind::Interrupted.into()); }
-        let result = with_access(access, |guard| guard.save_settings(path, config, sealed, Some(failed.as_deref().unwrap_or(&base))));
+        let cancelled = self.cancelled.clone();
+        let result = crate::command_output::within(std::time::Duration::from_secs(60), move || cancelled.load(std::sync::atomic::Ordering::Acquire), || {
+            with_access(access, |guard| guard.save_settings(path, config, sealed, Some(failed.as_deref().unwrap_or(&base))))
+        });
         if result.is_ok() { *failed = None; }
         else if failed.is_none() { *failed = Some(Box::new(base)); }
         result
@@ -372,6 +374,7 @@ impl ConfigAccess {
     pub fn save_settings(&self, path: &Path, config: &mut Config, sealed: &str, base: Option<&Config>) -> io::Result<()> {
         self.writable()?;
         let _lock = lock_config(path)?;
+        crate::command_output::check()?;
         let existing = source(path)?;
         config.vault.sealed = match &existing {
             Some(disk) => {
