@@ -5,9 +5,6 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 #[allow(dead_code)]
-#[path = "random.rs"]
-mod random;
-
 #[derive(Clone, Debug, PartialEq)]
 enum Op { Out(Vec<u8>), Resize(Size), Scroll(i32), ClearDisplay(bool), ClearHistory, Limit(usize) }
 

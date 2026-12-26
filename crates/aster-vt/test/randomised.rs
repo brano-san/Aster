@@ -3,9 +3,6 @@ use random::Random;
 use tests::grid;
 use search::{Search, SearchOptions, VisibleMatch};
 
-#[path = "random.rs"]
-mod random;
-
 fn terminal(size: Size, scrollback: usize) -> Terminal {
     Terminal::new(size, Options { scrollback, ..Options::default() }, Arc::new(|_| {}))
 }

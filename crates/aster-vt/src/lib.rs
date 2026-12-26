@@ -1372,6 +1372,10 @@ mod search_stream;
 mod fixture_tests;
 
 #[cfg(test)]
+#[path = "../test/random.rs"]
+mod random;
+
+#[cfg(test)]
 #[path = "../test/randomised.rs"]
 mod randomised;
 
