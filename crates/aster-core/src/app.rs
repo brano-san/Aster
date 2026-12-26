@@ -1712,10 +1712,7 @@ impl App {
                     }
                 }
             }
-            SettingsTab(page) if page < crate::settings::PAGES.len() => {
-                self.open_settings();
-                self.show_settings_page(page);
-            }
+            SettingsTab(page) if page < crate::settings::PAGES.len() => self.open_settings_page(page),
             SettingsTab(_) => {}
             ReconnectTab | DisconnectTab => {
                 if let Some(pane) = self.focused_pane().filter(|id| self.panes.get(id).is_some_and(|p| !p.profile.is_local())) {

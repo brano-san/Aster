@@ -618,6 +618,7 @@
 "Profile changed or was deleted. Reopen it before saving." = "Профиль изменён или удалён. Перед сохранением откройте его заново."
 "Snippet was deleted or renamed. Copy your draft before closing." = "Сниппет удалён или переименован. Скопируйте черновик перед закрытием."
 "Snippet text changed. Copy your draft before closing." = "Текст сниппета изменился. Скопируйте черновик перед закрытием."
+"Save or close the open editor first" = "Сначала сохраните или закройте открытый редактор"
 "This field is unavailable. Press Esc to discard the draft." = "Поле недоступно. Нажмите Esc, чтобы отменить правки."
 "This setting changed. Press Esc to discard the draft." = "Настройка изменилась. Нажмите Esc, чтобы отменить правки."
 "Shortcut changed. Select again." = "Сочетание изменилось. Повторите выбор."

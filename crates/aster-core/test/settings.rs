@@ -3033,3 +3033,20 @@ fn sync_status_says_that_snapshots_of_an_encrypted_config_are_not_encrypted() {
         }
     }
 }
+
+#[test]
+fn an_open_profile_editor_keeps_its_page_until_it_is_finished() {
+    let pages: [fn(&mut App); 2] = [|a| a.search_settings("cursor".into()), |a| a.run(Action::SettingsTab(0))];
+    for open in pages {
+        let mut a = app();
+        select_profile(&mut a, "Alpha");
+        key(&mut a, Key::Enter);
+        let before = a.settings.as_ref().map(|page| (page.page, page.query.clone())).unwrap();
+        a.tab_toast = None;
+        open(&mut a);
+        let page = a.settings.as_ref().unwrap();
+        assert!(page.editor.is_some());
+        assert_eq!((page.page, page.query.clone()), before);
+        assert!(a.tab_toast.is_some());
+    }
+}

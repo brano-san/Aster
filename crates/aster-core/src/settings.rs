@@ -945,9 +945,19 @@ impl App {
         self.dirty = true;
     }
 
-    pub(crate) fn search_settings(&mut self, query: String) {
+    fn open_settings_unless_editing(&mut self) -> bool {
         self.open_settings();
-        if !self.finish_inline_edit() { return; }
+        let editing = self.settings.as_ref().is_some_and(|page| page.editor.is_some() || page.group_editor.is_some() || page.scheme_editor.is_some() || page.vault_dialog.is_some());
+        if editing { self.toast(t("Save or close the open editor first").into(), crate::app::TOAST); }
+        !editing
+    }
+
+    pub(crate) fn open_settings_page(&mut self, page: usize) {
+        if self.open_settings_unless_editing() { self.show_settings_page(page); }
+    }
+
+    pub(crate) fn search_settings(&mut self, query: String) {
+        if !self.open_settings_unless_editing() || !self.finish_inline_edit() { return; }
         if self.settings.as_ref().is_some_and(|page| page.colors_page() || page.extensions_page() || PAGES[page.page] == VAULT) { self.show_settings_page(0); }
         if let Some(page) = self.settings.as_mut() {
             page.query = query;
