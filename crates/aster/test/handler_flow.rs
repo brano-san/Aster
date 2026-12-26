@@ -1,0 +1,409 @@
+use super::fake::{Fake, Screen, Shell};
+use super::*;
+use crate::test_dir::TestDir;
+use std::time::{Duration, Instant};
+
+struct Running(Option<Workers>);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if let Some((vault, extensions, local, history, _publication, images)) = self.0.take() {
+            images.finish();
+            let _ = history.join();
+            local.finish();
+            drop((extensions, vault));
+        }
+    }
+}
+
+struct Bench {
+    handler: Handler<Fake>,
+    _workers: Running,
+    shell: Arc<Shell>,
+    dir: TestDir,
+}
+
+impl Bench {
+    fn new() -> Self {
+        let dir = TestDir::new("handler");
+        let shell = Shell::install();
+        std::fs::write(dir.join("config.toml"), Config::default().to_text()).unwrap();
+        let startup = crate::crash::ExtensionStartup::new(true, false);
+        let (handler, workers) = Handler::new(Some(dir.as_path()), Config::default(), Idle, false, false, startup, || {}).unwrap();
+        Self { handler, _workers: Running(Some(workers)), shell, dir }
+    }
+
+    fn open(&mut self, id: WindowId) -> Screen {
+        let window = Screen::new(id);
+        self.handler.created(&window, false);
+        window
+    }
+
+    fn pane(&self, window: &Screen) -> PaneId { self.handler.windows[&window.id].app.cli_focused_id().unwrap() }
+
+    fn turn(&mut self, windows: &[&Screen]) {
+        self.handler.before_wake();
+        for window in windows {
+            if self.handler.windows.contains_key(&window.id) { self.handler.woken(window); }
+        }
+    }
+
+    fn settle(&mut self, windows: &[&Screen], done: impl Fn(&Handler<Fake>) -> bool) {
+        let limit = Instant::now() + Duration::from_secs(10);
+        while !done(&self.handler) {
+            assert!(Instant::now() < limit, "the expected state never came");
+            self.turn(windows);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn start_shell(&mut self, window: &Screen) -> PaneId {
+        self.handler.redraw(window);
+        let key = (window.id, self.pane(window));
+        self.settle(&[window], |handler| handler.sessions.contains_key(&key));
+        key.1
+    }
+
+    fn finish_settings_work(&mut self) {
+        for _ in 0..3 {
+            let (done, wait) = crossbeam_channel::bounded(1);
+            assert!(self.handler.secrets.sync_config(move |_| { let _ = done.send(()); None }));
+            wait.recv_timeout(Duration::from_secs(10)).unwrap();
+            self.handler.drain_store();
+        }
+    }
+
+    fn file(&self) -> String { std::fs::read_to_string(self.dir.join("config.toml")).unwrap() }
+    fn saved_lines(&self) -> usize { Config::parse(&self.file()).unwrap().terminal.scrollback_lines }
+    fn session(&self) -> SessionState { serde_json::from_str(&std::fs::read_to_string(self.dir.join("session.json")).unwrap()).unwrap() }
+}
+
+fn lines(count: usize) -> Config {
+    let mut config = Config::default();
+    config.terminal.scrollback_lines = count;
+    config
+}
+
+fn wait_for(done: impl Fn() -> bool) {
+    let limit = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(Instant::now() < limit, "the expected state never came");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn a_starting_shell_and_its_early_input_follow_a_moved_pane() {
+    let mut bench = Bench::new();
+    let (first, second) = (bench.open(1), bench.open(2));
+    let shell = bench.shell.clone();
+    let gate = shell.gate.lock().unwrap();
+    bench.handler.redraw(&first);
+    let pane = bench.pane(&first);
+    bench.handler.effect(&first, Effect::Write { pane, origin: Some(pane), bytes: b"early".to_vec() });
+    bench.handler.effect(&first, Effect::MovePaneWindow { pane, target: Some(2), point: None });
+    assert!(bench.handler.sessions.is_empty());
+    drop(gate);
+    bench.settle(&[&first, &second], |handler| handler.sessions.contains_key(&(2, pane)));
+    assert!(!bench.handler.sessions.contains_key(&(1, pane)));
+    wait_for(|| shell.typed() == "early");
+    bench.handler.destroyed(&first);
+    assert!(bench.handler.sessions.contains_key(&(2, pane)));
+    bench.handler.destroyed(&second);
+    assert!(bench.handler.sessions.is_empty());
+    wait_for(|| shell.alive() == 0);
+}
+
+#[test]
+fn a_shell_that_exits_closes_its_pane() {
+    let mut bench = Bench::new();
+    let window = bench.open(1);
+    let pane = bench.start_shell(&window);
+    bench.shell.exit();
+    bench.settle(&[&window], |handler| handler.sessions.is_empty());
+    assert!(bench.handler.windows[&1].app.terminal(pane).is_none());
+}
+
+#[test]
+fn restart_checks_the_settings_saves_the_session_and_closes_every_window() {
+    let mut bench = Bench::new();
+    let (first, second) = (bench.open(1), bench.open(2));
+    bench.handler.effect(&first, Effect::Restart);
+    assert!(!bench.handler.restarting);
+    let limit = Instant::now() + Duration::from_secs(10);
+    while !bench.handler.restarting {
+        assert!(Instant::now() < limit);
+        if bench.handler.extension_actions.is_empty() {
+            let actions = &mut bench.handler.extension_actions;
+            crate::extension_actions::Source::default().push(aster_core::extensions::Action::Notify("late".into()), false, |source| actions.push("id".into(), source)).unwrap();
+        }
+        bench.handler.before_wake();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(!bench.handler.extension_actions.is_empty());
+    assert!(!first.closed() && !second.closed());
+    bench.turn(&[&first, &second]);
+    assert!(first.closed() && second.closed());
+    assert_eq!(bench.session().windows.len(), 2);
+}
+
+#[test]
+fn restart_with_unsaved_settings_is_refused() {
+    let mut bench = Bench::new();
+    let window = bench.open(1);
+    let mut changed = Config::default();
+    changed.appearance.software_rendering = !changed.appearance.software_rendering;
+    std::fs::write(bench.dir.join("config.toml"), changed.to_text()).unwrap();
+    bench.handler.effect(&window, Effect::Restart);
+    bench.finish_settings_work();
+    bench.turn(&[&window]);
+    assert!(!bench.handler.restart_preparing && !bench.handler.restarting && !window.closed());
+    assert!(bench.handler.admit_restart(Restart::Settings(1)));
+}
+
+#[test]
+fn a_tab_opened_after_the_restart_save_is_saved_again() {
+    let mut bench = Bench::new();
+    let window = bench.open(1);
+    bench.handler.prepare_restart_session(Restart::Settings(1), crate::update::running_exe().unwrap());
+    wait_for(|| bench.dir.join("session.json").exists());
+    bench.handler.windows.get_mut(&1).unwrap().app.open_default_tab();
+    bench.settle(&[&window], |handler| handler.restarting);
+    assert_eq!(bench.session().windows[0].tabs.len(), 2);
+}
+
+#[test]
+fn closing_the_last_window_saves_its_tabs_and_stops_its_shell() {
+    let mut bench = Bench::new();
+    let window = bench.open(1);
+    bench.start_shell(&window);
+    bench.handler.event(&window, Event::SessionEnding);
+    assert!(bench.handler.closing_session && window.closed());
+    bench.handler.destroyed(&window);
+    assert!(bench.handler.windows.is_empty() && bench.handler.sessions.is_empty() && !bench.handler.closing_session);
+    wait_for(|| bench.dir.join("session.json").exists() && bench.shell.alive() == 0);
+    assert_eq!(bench.session().windows[0].tabs.len(), 1);
+}
+
+#[test]
+fn a_refused_final_save_is_repeated_when_the_window_is_gone() {
+    let mut bench = Bench::new();
+    let window = bench.open(1);
+    let mut store = crate::session_store::Store::start(|_| std::panic::resume_unwind(Box::new(())), |_, _| {}).unwrap();
+    store.checkpoint(SessionState::default());
+    let limit = Instant::now() + Duration::from_secs(10);
+    while store.full(&bench.handler.local_spawns, || {}) { assert!(Instant::now() < limit); }
+    bench.handler.checkpoint = Some(store);
+    bench.handler.windows.get_mut(&1).unwrap().app.run(aster_core::keymap::Action::CloseWindow);
+    bench.handler.effects_ready(&window);
+    assert!(window.closed() && bench.handler.retry_save && !bench.dir.join("session.json").exists());
+    bench.handler.destroyed(&window);
+    wait_for(|| bench.dir.join("session.json").exists());
+    assert_eq!(bench.session().windows[0].tabs.len(), 1);
+}
+
+#[test]
+fn queued_effects_run_in_order_before_those_of_the_window() {
+    let mut bench = Bench::new();
+    let window = bench.open(1);
+    bench.handler.apply(&window, true);
+    window.calls.borrow_mut().clear();
+    let state = bench.handler.windows.get_mut(&1).unwrap();
+    state.queued.push_back((vec![Effect::SetClipboard("one".into()), Effect::Title("two".into())], None));
+    state.queued.push_back((vec![Effect::SetClipboard("three".into())], None));
+    state.app.run(aster_core::keymap::Action::CloseWindow);
+    bench.handler.effects_ready(&window);
+    assert_eq!(*window.calls.borrow(), ["copy one", "title two", "copy three", "close"]);
+}
+
+#[test]
+fn a_reply_that_is_too_late_does_not_stop_the_next_one() {
+    let mut bench = Bench::new();
+    let window = bench.open(1);
+    let pane = bench.start_shell(&window);
+    let events = bench.handler.store_events.clone();
+    let session = bench.handler.sessions[&(1, pane)].id();
+    let stale = || AccessPrompt { session: Some((pane, crossbeam_channel::bounded(0).1)), issue: None, reply: Box::new(|_| panic!("a closed session was answered")) };
+    let secret = || Ok(Some("secret".to_owned()));
+    let replies = [
+        StoreEvent::EnvSet(9, 0, 0, None),
+        StoreEvent::EnvSet(1, pane, 99, None),
+        StoreEvent::VaultAccess(1, stale()),
+        StoreEvent::SerialPorts(1, pane, 99, Ok(Vec::new())),
+        StoreEvent::TypeSecret { window: 9, pane, session, request: 1, enter: true, result: secret() },
+        StoreEvent::TypeSecret { window: 1, pane, session, request: 99, enter: true, result: secret() },
+        StoreEvent::Fill { window: 9, pane, session: Some(session), key: String::new(), request: 1, result: secret() },
+        StoreEvent::Fill { window: 1, pane, session: Some(session), key: String::new(), request: 99, result: secret() },
+        StoreEvent::RestartReady(99, 1, Err("late".into())),
+    ];
+    for reply in replies {
+        bench.handler.scanning_containers = true;
+        events.post(reply);
+        events.post(StoreEvent::Containers(Vec::new()));
+        bench.handler.drain_store();
+        assert!(!bench.handler.scanning_containers);
+    }
+    assert!(bench.handler.vault_access.is_empty());
+    bench.handler.effect(&window, Effect::Write { pane, origin: Some(pane), bytes: b"done".to_vec() });
+    wait_for(|| !bench.shell.typed().is_empty());
+    assert_eq!(bench.shell.typed(), "done");
+}
+
+#[test]
+fn a_late_environment_reply_reaches_the_shell_in_its_new_window() {
+    let mut bench = Bench::new();
+    let (first, second) = (bench.open(1), bench.open(2));
+    let pane = bench.start_shell(&first);
+    bench.handler.windows[&1].app.terminal(pane).unwrap().lock().feed(b"\x1b]133;A\x07");
+    let prepared = crate::environment_set::Prepared { command: "set".into(), reads: Vec::new() };
+    bench.handler.store_events.post(StoreEvent::EnvSet(1, pane, 0, Some(prepared)));
+    bench.handler.effect(&first, Effect::MovePaneWindow { pane, target: Some(2), point: None });
+    bench.handler.destroyed(&first);
+    bench.turn(&[&second]);
+    wait_for(|| bench.shell.typed().contains("set"));
+}
+
+#[test]
+fn password_prompts_are_answered_in_order_and_follow_their_pane() {
+    let mut bench = Bench::new();
+    let (first, second) = (bench.open(1), bench.open(2));
+    let pane = bench.start_shell(&first);
+    let answers = Arc::new(Mutex::new(Vec::new()));
+    let (_lease, lifetime) = crossbeam_channel::bounded(0);
+    let prompt = |name: &'static str, session| {
+        let answers = answers.clone();
+        AccessPrompt { session, issue: None, reply: Box::new(move |password| answers.lock().unwrap().push((name, password.map(|p| p.to_string())))) }
+    };
+    for prompt in [prompt("pane", Some((pane, lifetime.clone()))), prompt("first", None), prompt("last", None), prompt("next", Some((pane, lifetime)))] {
+        bench.handler.store_events.post(StoreEvent::VaultAccess(1, prompt));
+    }
+    bench.handler.drain_store();
+    let answer = |bench: &mut Bench, window: &Screen, password: &str| {
+        use aster_core::input::{Key, Mods};
+        std::thread::sleep(Duration::from_millis(550));
+        bench.handler.event(window, Event::Timer);
+        for ch in password.chars() { bench.handler.event(window, Event::Char(ch)); }
+        bench.handler.event(window, Event::Key { key: Key::Enter, mods: Mods::NONE, pressed: true });
+    };
+    bench.handler.effect(&first, Effect::MovePaneWindow { pane, target: Some(2), point: None });
+    for (window, password) in [(&first, "a"), (&second, "b"), (&second, "c"), (&first, "d")] { answer(&mut bench, window, password); }
+    let given = std::mem::take(&mut *answers.lock().unwrap());
+    let expected = [("first", "a"), ("pane", "b"), ("next", "c"), ("last", "d")];
+    assert_eq!(given, expected.map(|(name, password)| (name, Some(password.to_owned()))));
+    assert!(bench.handler.vault_access.is_empty());
+}
+
+#[test]
+fn settings_wait_for_the_editor_save_and_never_replace_its_text() {
+    let mut bench = Bench::new();
+    let window = bench.open(1);
+    let text = lines(3000).to_text();
+    bench.handler.effect(&window, Effect::SaveRawConfig { text: text.clone(), expected: Some(bench.file()) });
+    bench.handler.effect(&window, Effect::SaveConfig(lines(4000).to_text()));
+    assert_eq!(bench.handler.config, Config::default());
+    bench.finish_settings_work();
+    assert_eq!(bench.file(), text);
+    assert_eq!(bench.handler.config.terminal.scrollback_lines, 3000);
+    bench.handler.effect(&window, Effect::SaveConfig(lines(4000).to_text()));
+    bench.finish_settings_work();
+    assert_eq!(bench.saved_lines(), 4000);
+}
+
+#[test]
+fn a_file_read_before_the_last_change_is_ignored() {
+    let mut bench = Bench::new();
+    let window = bench.open(1);
+    let broken = || ConfigStatus::Unreadable("old".into());
+    let read = StoreEvent::Config(bench.handler.writes.read_revision, None, Err(()), Err(broken()));
+    bench.handler.effect(&window, Effect::SaveConfig(lines(4000).to_text()));
+    bench.handler.store_events.post(read);
+    bench.handler.drain_store();
+    assert_ne!(bench.handler.writes.status(), broken());
+    bench.finish_settings_work();
+    assert_eq!(bench.handler.config.terminal.scrollback_lines, 4000);
+    assert_eq!(bench.saved_lines(), 4000);
+}
+
+fn refuse_settings(bench: &mut Bench, window: &Screen) -> Instant {
+    std::fs::create_dir(bench.dir.join("config.toml.lock")).unwrap();
+    bench.handler.effect(window, Effect::SaveConfig(lines(3000).to_text()));
+    bench.finish_settings_work();
+    assert!(matches!(bench.handler.writes.status(), ConfigStatus::Unsaved(_)));
+    assert_eq!(bench.handler.config.terminal.scrollback_lines, 3000);
+    bench.handler.writes.retry_at().unwrap()
+}
+
+#[test]
+fn a_refused_settings_change_is_retried_once_by_the_timer() {
+    for repaired in [true, false] {
+        let mut bench = Bench::new();
+        let window = bench.open(1);
+        let at = refuse_settings(&mut bench, &window);
+        if repaired { std::fs::remove_dir(bench.dir.join("config.toml.lock")).unwrap(); }
+        let revision = bench.handler.writes.revision;
+        assert_eq!(bench.handler.before_wait(at - Duration::from_millis(1)).map(|next| next <= at), Some(true));
+        assert_eq!(bench.handler.writes.revision, revision);
+        bench.handler.before_wait(at);
+        assert_eq!(bench.handler.writes.revision, revision + 1);
+        bench.finish_settings_work();
+        assert_eq!(bench.handler.writes.retry_at(), None);
+        assert_eq!(bench.handler.writes.status() == ConfigStatus::Valid, repaired);
+        assert_eq!(bench.saved_lines() == 3000, repaired);
+    }
+}
+
+#[test]
+fn discarding_a_refused_settings_change_reads_the_file_again() {
+    let mut bench = Bench::new();
+    let window = bench.open(1);
+    refuse_settings(&mut bench, &window);
+    bench.handler.effect(&window, Effect::DiscardSettings);
+    bench.finish_settings_work();
+    assert_eq!(bench.handler.config, Config::default());
+    assert_eq!(bench.handler.writes.status(), ConfigStatus::Valid);
+    assert_eq!(bench.handler.writes.retry_at(), None);
+}
+
+#[test]
+fn a_change_refused_by_a_broken_file_is_written_over_its_repaired_text() {
+    let mut bench = Bench::new();
+    let window = bench.open(1);
+    let broken = "terminal = [";
+    std::fs::write(bench.dir.join("config.toml"), broken).unwrap();
+    bench.handler.effect(&window, Effect::CheckConfigFile);
+    bench.finish_settings_work();
+    assert!(matches!(bench.handler.writes.status(), ConfigStatus::Unreadable(_)));
+    bench.handler.effect(&window, Effect::SaveConfig(lines(3000).to_text()));
+    bench.finish_settings_work();
+    assert_eq!(bench.file(), broken);
+    let mut repaired = Config::default();
+    repaired.terminal.open_on_start = !repaired.terminal.open_on_start;
+    bench.handler.effect(&window, Effect::SaveRawConfig { text: repaired.to_text(), expected: Some(broken.into()) });
+    bench.finish_settings_work();
+    repaired.terminal.scrollback_lines = 3000;
+    assert_eq!(Config::parse(&bench.file()).unwrap(), repaired);
+    assert_eq!(bench.handler.config, repaired);
+    assert_eq!(bench.handler.writes.status(), ConfigStatus::Valid);
+}
+
+#[test]
+fn the_preview_of_a_remote_file_is_cancelled_when_its_pane_moves() {
+    let mut bench = Bench::new();
+    let (first, _second) = (bench.open(1), bench.open(2));
+    let pane = bench.pane(&first);
+    let request = aster_ssh::client::Request {
+        destination: "nobody@host.invalid".into(),
+        resolve: |_, _| { std::thread::sleep(Duration::from_secs(20)); Err(std::io::ErrorKind::NotFound.into()) },
+        ..Default::default()
+    };
+    let (connection, client) = aster_ssh::client::start_with_reads(request, |error| error.into(), |_| String::new(), None);
+    let _reads = client.clone();
+    let (control, tickets) = crate::remote_reads::Control::new(connection.input.clone(), client);
+    bench.handler.remotes.insert((1, pane), control);
+    bench.handler.effect(&first, Effect::Files { pane, request: aster_core::files::FileRequest::View { remote: "/big.png".into(), preview: true, target: Some(pane) } });
+    let ticket = tickets.try_recv().unwrap();
+    assert!(!crate::remote_reads::cancelled(&ticket));
+    bench.handler.effect(&first, Effect::MovePaneWindow { pane, target: Some(2), point: None });
+    assert!(bench.handler.remotes.contains_key(&(2, pane)));
+    assert!(crate::remote_reads::cancelled(&ticket));
+}

@@ -1,5 +1,11 @@
 use super::*;
 use crate::cli::{Command, Request};
+use fake::{Idle, Screen};
+
+#[path = "fake_platform.rs"]
+mod fake;
+#[path = "handler_flow.rs"]
+mod flow;
 
 #[test]
 fn open_on_start_only_controls_the_first_window_without_a_restored_session() {
@@ -140,17 +146,10 @@ fn pointer_motion_skips_panel_and_sleep_scans() {
     assert!(session_effect(&Effect::Close));
 }
 
-#[derive(Clone)]
-struct TestWake;
-
-impl Waker for TestWake {
-    fn wake(&self) {}
-}
-
 #[test]
 fn failed_search_worker_finishes_request() {
     let (tx, rx) = unbounded();
-    let events = StoreEvents { tx, waker: TestWake };
+    let events = StoreEvents { tx, waker: Idle };
     let (send, queries) = std::sync::mpsc::channel();
     let work = aster_core::file_finder::Work { id: 8, generation: Arc::new(4.into()), queries, cwd: None, pid: None, fallback: None };
     crate::worker::fail_after(0);
@@ -164,7 +163,7 @@ fn failed_search_worker_finishes_request() {
 #[test]
 fn failed_request_returns_its_data_once_and_allows_retry() {
     let (tx, rx) = unbounded();
-    let events = StoreEvents { tx, waker: TestWake };
+    let events = StoreEvents { tx, waker: Idle };
     let submit = || events.request("aster-test", String::from("folder"),
         |dir| StoreEvent::WorkspaceRoot(1, 2, dir, Some("root".into())),
         |dir, _| StoreEvent::WorkspaceRoot(1, 2, dir, None));
@@ -280,7 +279,7 @@ fn retry_timer_requests_a_real_frame_and_spawns_the_pending_pane_once() {
 #[test]
 fn connection_survives_backlog_and_is_consumed_once_by_the_current_launch() {
     let (tx, rx) = unbounded();
-    let events = StoreEvents { tx, waker: TestWake };
+    let events = StoreEvents { tx, waker: Idle };
     for _ in 0..128 { events.post(StoreEvent::SerialPorts(1, 2, 1, Ok(Vec::new()))); }
     let notice = crate::session::ConnectionNotice::default();
     let callback = notice.clone();
@@ -403,7 +402,7 @@ fn cwd_wake_steady() {
 #[test]
 fn failed_open_replies_once_to_original_window() {
     let (tx, rx) = unbounded();
-    let events = StoreEvents { tx, waker: TestWake };
+    let events = StoreEvents { tx, waker: Idle };
     for kind in [std::io::ErrorKind::WouldBlock, std::io::ErrorKind::Other] {
         events.open_reply(18)(Err(kind.into()));
         assert!(matches!(rx.try_recv(), Ok(StoreEvent::OutputPathError(18))));
@@ -420,7 +419,7 @@ fn failed_open_replies_once_to_original_window() {
 #[test]
 fn a_failed_password_save_reaches_the_window_that_asked() {
     let (tx, rx) = unbounded();
-    let events = StoreEvents { tx, waker: TestWake };
+    let events = StoreEvents { tx, waker: Idle };
     events.save_reply(9)(Ok(None));
     assert!(rx.try_recv().is_err());
     events.save_reply(9)(Err(VaultIssue::SaveFailed));
@@ -432,7 +431,7 @@ fn every_export_failure_reaches_the_window_that_asked() {
     let dir = crate::test_dir::TestDir::new("export-failure");
     std::fs::write(dir.join("exports"), "file").unwrap();
     let (tx, rx) = unbounded();
-    let events = StoreEvents { tx, waker: TestWake };
+    let events = StoreEvents { tx, waker: Idle };
     let export = |dir: Option<PathBuf>| {
         events.export(7, dir, "aster-export", "command-1.md".into(), |dir, name| crate::export_file::create(&dir.join("exports"), name, |_| Ok(())));
         let StoreEvent::Exported(7, name, Err(error)) = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap() else { panic!() };
@@ -674,59 +673,12 @@ fn layout_worktree_split_follows_pane_after_source_closes() {
     }
 }
 
-struct Listener {
-    active: bool,
-    trees: std::cell::Cell<usize>,
-}
-
-impl Window for Listener {
-    const USES_PRIMARY_SELECTION: bool = false;
-    fn accessibility_active(&self) -> bool { self.active }
-    fn update_accessibility(&self, _: aster_core::accessibility::Tree) { self.trees.set(self.trees.get() + 1); }
-    fn id(&self) -> WindowId { 1 }
-    fn size(&self) -> (u32, u32) { unreachable!() }
-    fn set_client_size(&self, _: u32, _: u32) { unreachable!() }
-    fn restore_placement(&self, _: aster_platform::Placement) { unreachable!() }
-    fn scale(&self) -> f32 { unreachable!() }
-    fn request_redraw(&self) { unreachable!() }
-    fn set_title(&self, _: &str) { unreachable!() }
-    fn set_cursor(&self, _: aster_core::input::CursorIcon) { unreachable!() }
-    fn begin_move(&self) { unreachable!() }
-    fn minimize(&self) { unreachable!() }
-    fn toggle_maximize(&self) { unreachable!() }
-    fn is_maximized(&self) -> bool { unreachable!() }
-    fn toggle_fullscreen(&self) { unreachable!() }
-    fn is_fullscreen(&self) -> bool { unreachable!() }
-    fn close(&self) { unreachable!() }
-    fn activate(&self) { unreachable!() }
-    fn open_window(&self, _: WindowOptions) { unreachable!() }
-    fn placement(&self) -> aster_platform::Placement { unreachable!() }
-    fn set_primary_selection(&self, _: &str) { unreachable!() }
-    fn primary_selection_text(&self, _: PasteTarget) -> Option<String> { unreachable!() }
-    fn terminal_clipboard(&self, _: bool, _: aster_platform::ClipboardReceiver) -> std::io::Result<()> { unreachable!() }
-    fn set_clipboard_text(&self, _: &str) { unreachable!() }
-    fn set_clipboard_html(&self, _: &str, _: &str) { unreachable!() }
-    fn set_ime_area(&self, _: aster_gfx::render::Rect) { unreachable!() }
-    fn is_dark_mode(&self) -> bool { unreachable!() }
-    fn set_dark(&self, _: bool) { unreachable!() }
-    fn set_timer(&self, _: u32) { unreachable!() }
-    fn request_attention(&self) { unreachable!() }
-    fn set_surface(&self, _: aster_core::config::Backdrop, _: f32) -> aster_platform::Surface { unreachable!() }
-    fn set_visible(&self, _: bool) { unreachable!() }
-    fn set_frame(&self, _: aster_core::config::WindowFrame) { unreachable!() }
-    fn is_visible(&self) -> bool { unreachable!() }
-    fn is_foreground(&self) -> bool { unreachable!() }
-    fn dock(&self, _: Option<DockSpec>) { unreachable!() }
-    fn set_global_hotkey(&self, _: Option<(aster_core::input::Key, aster_core::input::Mods)>, _: Box<dyn FnOnce(bool) + Send>) { unreachable!() }
-    fn set_progress(&self, _: Option<aster_core::app::Progress>) { unreachable!() }
-}
-
 #[test]
 fn the_accessibility_tree_is_built_only_for_a_listening_client() {
-    let listening = Listener { active: true, trees: Default::default() };
+    let listening = Screen { listening: true, ..Screen::new(1) };
     assert!(publish_accessibility(&listening, Default::default));
     assert_eq!(listening.trees.get(), 1);
-    let idle = Listener { active: false, trees: Default::default() };
+    let idle = Screen::new(1);
     assert!(!publish_accessibility(&idle, || panic!("the tree was built without a client")));
     assert_eq!(idle.trees.get(), 0);
 }

@@ -64,3 +64,7 @@ fn rejected_launch_discards_only_the_unchanged_copy() {
     discard_unopened(&file, modified);
     assert!(!file.exists());
 }
+
+pub(crate) fn cancelled(ticket: &Ticket) -> bool {
+    matches!(ticket.result.try_recv(), Err(crossbeam_channel::TryRecvError::Disconnected))
+}

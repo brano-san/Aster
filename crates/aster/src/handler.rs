@@ -495,20 +495,15 @@ fn populate_window(app: &mut App, saved: Option<WindowState>, first: bool, reque
 
 
 impl<P: Platform> Handler<P> {
-    pub fn new(config: Config, waker: <P::Windows as WindowSystem>::Waker, encrypted: bool, first_run: bool, extension_startup: crate::crash::ExtensionStartup) -> std::io::Result<(Self, Workers)> {
-        let (paste_images, paste_shutdown) = crate::paste_image::Worker::start(|| {
-            crate::paste_image::cleanup();
-            if let Err(error) = aster_ssh::edit_copies::remove_old(&aster_ssh::edit_copies::directory(), std::time::SystemTime::now()) {
-                tracing::warn!("edit copy cleanup: {error}");
-            }
-        })?;
+    pub fn new(dir: Option<&Path>, config: Config, waker: <P::Windows as WindowSystem>::Waker, encrypted: bool, first_run: bool, extension_startup: crate::crash::ExtensionStartup, remove_old_copies: impl FnOnce() + Send + 'static) -> std::io::Result<(Self, Workers)> {
+        let (paste_images, paste_shutdown) = crate::paste_image::Worker::start(remove_old_copies)?;
         let mut sources = crate::profile_sources::Sources::new(P::shells(), P::ssh_command());
         if let Some((_, command)) = sources.switch(config.ssh.client) {
-            sources.ssh = crate::ssh_profiles::discover::<P>(&command, crate::config_dir::<P>());
+            sources.ssh = crate::ssh_profiles::discover::<P>(&command, dir);
         }
         sources.serial = crate::serial::profiles(crate::serial::ports());
         let mut profile_files = crate::profile_files::ProfileFiles::default();
-        let profile_dir = crate::config_dir::<P>().map(|dir| dir.join("profiles.d"));
+        let profile_dir = dir.map(|dir| dir.join("profiles.d"));
         sources.files = profile_files.load(profile_dir.as_deref());
         let profiles = sources.profiles();
         for error in &profile_files.errors {
@@ -518,7 +513,7 @@ impl<P: Platform> Handler<P> {
         let (file_tx, file_rx) = crossbeam_channel::bounded(crate::remote::MAX_DELIVERIES);
         let (note_tx, note_rx) = unbounded();
         let (local_spawns, local_worker) = crate::local_spawn::LocalSpawns::new()?;
-        let config_path = crate::config_path::<P>();
+        let config_path = dir.map(|dir| dir.join("config.toml"));
         let path = config_path.clone();
         let config_access = Arc::new(Mutex::new(ConfigAccess::default()));
         let access = config_access.clone();
@@ -530,7 +525,7 @@ impl<P: Platform> Handler<P> {
         let watch_events = store_events.clone();
         let config_watch = crate::config_watch::start(config_path.clone(), move || watch_events.post(StoreEvent::ConfigChanged))?;
         let history_events = store_events.clone();
-        let (history_jobs, history_worker) = crate::command_history::start(crate::config_dir::<P>().map(|dir| dir.join("history.jsonl")), move |reply| history_events.post(StoreEvent::History(reply)))?;
+        let (history_jobs, history_worker) = crate::command_history::start(dir.map(|dir| dir.join("history.jsonl")), move |reply| history_events.post(StoreEvent::History(reply)))?;
         let search_events = store_events.clone();
         let search_requests = crate::search_queue::start(move |id, request| {
             match request {
@@ -565,7 +560,7 @@ impl<P: Platform> Handler<P> {
             }
         }, move |update| events.post(StoreEvent::Vault(update)))?;
         let restore = encrypted || config.terminal.recover_tabs || config.terminal.persistent_sessions || crate::update::restarted();
-        let (session_destination, saved) = if let Some(path) = crate::session_path::<P>().filter(|_| !capturing()) {
+        let (session_destination, saved) = if let Some(path) = dir.map(|dir| dir.join("session.json")).filter(|_| !capturing()) {
             let (destination, saved) = crate::session_store::open(path, restore, encrypted || config.terminal.remember_closed_tabs);
             (Some(destination), saved)
         } else { (None, SessionState::default()) };
@@ -1137,8 +1132,9 @@ impl<P: Platform> Handler<P> {
         if config.ssh.client != self.config.ssh.client {
             if let Some((revision, command)) = self.sources.switch(config.ssh.client) {
                 let events = self.store_events.clone();
+                let dir = self.config_dir();
                 if let Err(error) = crate::worker::spawn("aster-ssh-profiles", move || {
-                    events.post(StoreEvent::SshProfiles(revision, crate::ssh_profiles::discover::<P>(&command, crate::config_dir::<P>())));
+                    events.post(StoreEvent::SshProfiles(revision, crate::ssh_profiles::discover::<P>(&command, dir.as_deref())));
                 }) {
                     tracing::warn!("cannot refresh SSH profiles: {error}");
                 }
@@ -2371,11 +2367,12 @@ impl<P: Platform> Handler<P> {
     }
 
     fn session_start(&mut self, window: WindowId, pane: PaneId) -> crate::session::Start {
+        let dir = self.config_dir();
         let state = self.windows.get_mut(&window).expect("session window");
         let raw_output = state.output.entry(pane).or_default().clone();
         self.extensions.watch(pane, state.app.pane_allows_output_stream(pane).then(|| raw_output.reader()));
         let events = self.store_events.clone();
-        let log = crate::session_log::Log::for_pane(pane, crate::config_dir::<P>().map(ToOwned::to_owned), Arc::new(move |serial, active, error| {
+        let log = crate::session_log::Log::for_pane(pane, dir, Arc::new(move |serial, active, error| {
             events.post(StoreEvent::SessionLog(window, pane, serial, active, error));
         }));
         crate::session::Start { log, log_job: state.app.take_initial_log_job(pane), flow: state.flow.clone(), raw_output,

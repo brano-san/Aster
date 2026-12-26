@@ -136,10 +136,6 @@ fn load_config(path: &Path) -> StartupConfig {
     loaded
 }
 
-pub fn session_path<P: Platform>() -> Option<PathBuf> {
-    config_dir::<P>().map(|d| d.join("session.json"))
-}
-
 pub fn state_path<P: Platform>() -> Option<PathBuf> {
     config_dir::<P>().map(|d| d.join("window.state"))
 }
@@ -293,7 +289,7 @@ fn run_window<P: Platform>(mut request: cli::Request, print_id: bool) -> Result<
     let state_path = state_path::<P>();
     let saved = state_path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| parse_placement(&t));
     let (placement, locked) = startup_placement(saved, config.window.remember_geometry, encrypted);
-    let (mut handler, (vault_worker, extensions, local_worker, history_worker, publication, paste_shutdown)) = handler::Handler::<P>::new(config, waker, encrypted, first_run, extension_startup)
+    let (mut handler, (vault_worker, extensions, local_worker, history_worker, publication, paste_shutdown)) = handler::Handler::<P>::new(config_dir::<P>(), config, waker, encrypted, first_run, extension_startup, remove_old_copies)
         .map_err(|e| aster_platform::PlatformError::new(0, format!("vault worker: {e}")))?;
     if let Some(error) = config_error { handler.report_config_error(error); }
     let pending_placement = handler.pending_placement.clone();
@@ -314,6 +310,13 @@ fn run_window<P: Platform>(mut request: cli::Request, print_id: bool) -> Result<
     drop(vault_worker);
     update::relaunch_if_requested::<P>();
     result
+}
+
+fn remove_old_copies() {
+    paste_image::cleanup();
+    if let Err(error) = aster_ssh::edit_copies::remove_old(&aster_ssh::edit_copies::directory(), std::time::SystemTime::now()) {
+        tracing::warn!("edit copy cleanup: {error}");
+    }
 }
 
 fn write_cli(mut output: impl std::io::Write, text: &str) {

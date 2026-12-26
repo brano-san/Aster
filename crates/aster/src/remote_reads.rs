@@ -173,5 +173,7 @@ impl Reads {
 }
 
 #[cfg(test)]
+pub(crate) use tests::cancelled;
+#[cfg(test)]
 #[path = "../test/remote_reads.rs"]
 mod tests;
