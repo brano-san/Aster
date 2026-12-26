@@ -1357,7 +1357,7 @@ async fn authenticate(handle: &mut Handle<Client>, dest: &Destination, req: &Req
         _ => Some(HashAlg::Sha256),
     };
     let mut methods: Option<MethodSet> = None;
-    let mut identities = Identities { paths: dest.identities(&req.home), vault: HashMap::new() };
+    let mut identities = Identities { paths: dest.identities(&req.home), vault: HashMap::new(), known: None, offer: AgentKeys::Listed };
 
     if (dest.auth == SshAuth::Agent || (dest.auth == SshAuth::Auto && req.use_agent)) && allows(&methods, MethodKind::PublicKey) {
         if let Some(r) = agent_auth(handle, dest, rsa, &mut identities, req, console).await {
@@ -1386,6 +1386,15 @@ async fn authenticate(handle: &mut Handle<Client>, dest: &Destination, req: &Req
                 console.lock().await.note("Key accepted. Further authentication is required.");
             } else {
                 console.lock().await.warn(&format!("The server rejected key {}.", path.display()));
+            }
+        }
+    }
+
+    if identities.known.as_ref().is_some_and(|known| dest.identities_only && !known.unreadable.is_empty()) && allows(&methods, MethodKind::PublicKey) {
+        identities.offer = AgentKeys::Others;
+        if let Some(r) = agent_auth(handle, dest, rsa, &mut identities, req, console).await {
+            if note(&r, &mut methods) {
+                return Ok(());
             }
         }
     }
@@ -1446,6 +1455,41 @@ type VaultKeys = HashMap<String, Option<String>>;
 struct Identities {
     paths: Vec<PathBuf>,
     vault: VaultKeys,
+    known: Option<KnownKeys>,
+    offer: AgentKeys,
+}
+
+struct KnownKeys {
+    listed: Vec<PublicKey>,
+    unreadable: Vec<String>,
+    missing: Vec<String>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum AgentKeys { Listed, Others }
+
+impl Identities {
+    async fn known(&mut self, dest: &Destination, req: &Request) -> &KnownKeys {
+        if self.known.is_none() {
+            let paths = self.paths.clone();
+            let found = crate::file_work::run(move || paths.iter().map(|path| {
+                if vault_identity(path).is_some() { (None, true) } else { (public_identity(path), !matches!(path.try_exists(), Ok(false))) }
+            }).collect()).await.unwrap_or_else(|_| vec![(None, true); self.paths.len()]);
+            let mut known = KnownKeys { listed: Vec::new(), unreadable: Vec::new(), missing: Vec::new() };
+            for (path, (mut key, present)) in self.paths.iter().zip(found) {
+                if let Some(id) = vault_identity(path).filter(|_| dest.identities_only) {
+                    key = vault_key(id, &mut self.vault, req).await.and_then(|encoded| crate::secrets::public_half(&encoded));
+                }
+                match key {
+                    Some(key) => known.listed.push(key),
+                    None if present => known.unreadable.push(path.display().to_string()),
+                    None => known.missing.push(path.display().to_string()),
+                }
+            }
+            self.known = Some(known);
+        }
+        self.known.as_ref().unwrap()
+    }
 }
 
 async fn vault_key(id: &str, vault: &mut VaultKeys, req: &Request) -> Option<String> {
@@ -1651,25 +1695,24 @@ async fn try_agent<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(handle: &
             return None;
         }
     };
-    console.lock().await.note(&format!("Agent identities: {}.", held.len()));
-    let keys: Vec<_> = held.into_iter().filter_map(|id| match id { AgentIdentity::PublicKey { key, .. } => Some(key), _ => None }).collect();
-    let paths = identities.paths.clone();
-    let mut listed: Vec<_> = crate::file_work::run(move || paths.iter().map(|path| vault_identity(path).is_none().then(|| public_identity(path)).flatten()).collect()).await
-        .unwrap_or_else(|_| vec![None; identities.paths.len()]);
-    if dest.identities_only && !keys.is_empty() {
-        for (path, key) in identities.paths.iter().zip(&mut listed) {
-            let Some(id) = vault_identity(path) else { continue };
-            *key = vault_key(id, &mut identities.vault, req).await.and_then(|encoded| crate::secrets::public_half(&encoded));
-        }
-    }
-    let unknown: Vec<_> = identities.paths.iter().zip(&listed).filter(|(_, key)| key.is_none()).map(|(path, _)| path.display().to_string()).collect();
-    let listed: Vec<_> = listed.into_iter().flatten().collect();
+    let offer = identities.offer;
+    if offer == AgentKeys::Listed { console.lock().await.note(&format!("Agent identities: {}.", held.len())); }
+    let mut keys: Vec<_> = held.into_iter().filter_map(|id| match id { AgentIdentity::PublicKey { key, .. } => Some(key), _ => None }).collect();
+    if keys.is_empty() { return None; }
+    let known = identities.known(dest, req).await;
     let offered = keys.len();
-    let keys = agent_order(keys, &listed, dest.identities_only && unknown.is_empty());
-    if keys.len() < offered {
-        console.lock().await.note(&format!("Skipped {} agent keys: IdentitiesOnly allows only the listed identity files.", offered - keys.len()));
-    } else if dest.identities_only && !unknown.is_empty() && keys.iter().any(|key| !listed.iter().any(|known| known.key_data() == key.key_data())) {
-        console.lock().await.note(&format!("IdentitiesOnly cannot be applied without the public key of {}: offering every agent key, the listed ones first.", unknown.join(", ")));
+    match offer {
+        AgentKeys::Listed => keys = agent_order(keys, &known.listed, dest.identities_only),
+        AgentKeys::Others => keys.retain(|key| !known.listed.iter().any(|file| file.key_data() == key.key_data())),
+    }
+    if offer == AgentKeys::Listed && keys.len() < offered {
+        let mut text = if known.unreadable.is_empty() {
+            format!("Skipped {} agent keys: IdentitiesOnly allows only the listed identity files.", offered - keys.len())
+        } else {
+            format!("IdentitiesOnly cannot be applied without the public key of {}: offering every agent key, the listed keys and files first.", known.unreadable.join(", "))
+        };
+        if !known.missing.is_empty() { text.push_str(&format!(" Not found: {}.", known.missing.join(", "))); }
+        console.lock().await.note(&text);
     }
     let mut last = None;
     for key in keys {

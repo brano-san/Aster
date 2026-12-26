@@ -380,10 +380,11 @@ fn identities_only_still_offers_the_agent_key_of_a_listed_identity() {
     };
     let skipped = "Skipped 1 agent keys";
     let all = "offering every agent key";
-    for (identity, unlocked, note) in [("%d/%r_127.0.0.1_key", false, skipped), ("vault:test-key", true, skipped), ("vault:test-key", false, all), ("%d/moved", false, all)] {
+    for (identity, unlocked, note) in [("%d/%r_127.0.0.1_key", false, skipped), ("vault:test-key", true, skipped), ("vault:test-key", false, all), ("%d/unreadable", false, all)] {
         for auth in [SshAuth::Agent, SshAuth::Auto] {
             let dir = temp_ssh_dir();
             std::fs::write(dir.join("ann_127.0.0.1_key"), CLIENT_KEY).unwrap();
+            std::fs::write(dir.join("unreadable"), "not a key").unwrap();
             std::fs::write(dir.join("config"), format!("Host work\n  HostName 127.0.0.1\n  Port {port}\n  User ann\n  IdentityAgent {agent}\n  IdentitiesOnly yes\n  IdentityFile {identity}\n")).unwrap();
             let mut req = request("work".into(), dir);
             req.verify_host_keys = false;
@@ -395,6 +396,59 @@ fn identities_only_still_offers_the_agent_key_of_a_listed_identity() {
             assert!(pane.seen.contains(note), "{identity}: {}", pane.seen);
             assert!(!pane.seen.contains("passphrase"), "{identity}: {}", pane.seen);
         }
+    }
+}
+
+fn foreign_keys() -> Vec<russh::keys::PrivateKey> {
+    (1..=11).map(|seed| russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[seed; 32]).into()).collect()
+}
+
+fn login_with_identities(port: u16, agent: &str, auth: SshAuth, dir: std::path::PathBuf, names: &[&str]) -> Pane {
+    let files: String = names.iter().map(|name| format!("  IdentityFile %d/{name}\n")).collect();
+    std::fs::write(dir.join("config"), format!("Host work\n  HostName 127.0.0.1\n  Port {port}\n  User ann\n  IdentityAgent {agent}\n  IdentitiesOnly yes\n{files}")).unwrap();
+    let mut req = request("work".into(), dir);
+    req.verify_host_keys = false;
+    req.use_agent = true;
+    req.profile.auth = Some(auth);
+    Pane { conn: start(req), seen: String::new() }
+}
+
+#[test]
+fn a_missing_identity_file_does_not_open_the_agent() {
+    let (port, _server_port) = serve();
+    let mut keys = foreign_keys();
+    keys.push(russh::keys::decode_secret_key(CLIENT_KEY, Some("pw")).unwrap());
+    let agent = agent_holding(keys);
+    let dir = temp_ssh_dir();
+    std::fs::write(dir.join("work"), CLIENT_KEY).unwrap();
+    let mut pane = login_with_identities(port, &agent, SshAuth::Auto, dir, &["deleted", "work"]);
+    pane.wait_for("welcome");
+    assert!(pane.seen.contains("Skipped 11 agent keys"), "{}", pane.seen);
+    assert!(!pane.seen.contains("rejected"), "{}", pane.seen);
+    let mut pane = login_with_identities(port, &agent, SshAuth::Agent, temp_ssh_dir(), &["deleted"]);
+    assert_eq!(pane.exit(), FAILED);
+    while let Ok(bytes) = pane.conn.output.try_recv() { pane.seen.push_str(&String::from_utf8_lossy(&bytes)); }
+    assert!(pane.seen.contains("Skipped 12 agent keys") && pane.seen.contains("Not found: ") && pane.seen.contains("deleted"), "{}", pane.seen);
+    assert!(!pane.seen.contains("Trying agent key"), "{}", pane.seen);
+}
+
+#[test]
+fn listed_files_are_tried_before_the_other_agent_keys() {
+    let (port, _server_port) = serve();
+    let client = russh::keys::decode_secret_key(CLIENT_KEY, Some("pw")).unwrap();
+    let mut pem = Vec::new();
+    russh::keys::encode_pkcs8_pem_encrypted(&client, b"pw", 10, &mut pem).unwrap();
+    for in_agent in [false, true] {
+        let agent = agent_holding(if in_agent { vec![client.clone()] } else { foreign_keys() });
+        let dir = temp_ssh_dir();
+        std::fs::write(dir.join("work.pem"), &pem).unwrap();
+        let mut pane = login_with_identities(port, &agent, SshAuth::Auto, dir, &["work.pem"]);
+        pane.wait_for("Enter passphrase");
+        assert!(pane.seen.contains("without the public key of") && pane.seen.contains("work.pem"), "{}", pane.seen);
+        assert!(!pane.seen.contains("Trying agent key"), "{}", pane.seen);
+        pane.send(if in_agent { "\r" } else { "pw\r" });
+        pane.wait_for("welcome");
+        assert_eq!(pane.seen.contains("Trying agent key"), in_agent, "{}", pane.seen);
     }
 }
 
