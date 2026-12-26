@@ -715,3 +715,21 @@ fn a_change_given_up_before_its_turn_is_not_written() {
     writes.begin().save(&access, &path, &mut mine, "", base).unwrap();
     assert_eq!(with_access(&access, |guard| guard.load(&path)).unwrap().terminal.font_size, 31.0);
 }
+
+#[test]
+fn a_file_without_comments_keeps_its_order() {
+    let dir = ConfigDir::new("order");
+    let path = dir.file();
+    let source = "[terminal]\nscrollback-lines = 1234\nfont-size = 13.0\n\n[mouse]\nwheel-lines = 7\n\n[appearance]\nopacity = 0.5\n";
+    for version in ["version = 2\n\n", ""] {
+        let source = format!("{version}{source}");
+        fs::write(&path, &source).unwrap();
+        let access = ConfigAccess::default();
+        let base = access.load(&path).unwrap();
+        let mut next = base.clone();
+        next.terminal.font_size = 20.0;
+        access.save_settings(&path, &mut next, "", Some(&base)).unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        assert_eq!(saved.trim_start_matches("version = 2\n").trim_start(), source.trim_start_matches("version = 2\n").trim_start().replace("13.0", "20.0"));
+    }
+}

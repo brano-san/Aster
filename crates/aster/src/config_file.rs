@@ -540,7 +540,7 @@ fn write_config(path: &Path, config: &Config, cipher: Option<&ConfigCipher>, exp
 }
 
 fn commented(source: Option<&str>, text: String) -> String {
-    source.filter(|source| source.contains('#')).and_then(|source| aster_core::config_text::keep_comments(source, &text)).unwrap_or(text)
+    source.and_then(|source| aster_core::config_text::keep_comments(source, &text)).unwrap_or(text)
 }
 
 fn save_error<E>(_: E) -> io::Error { io::Error::other(VaultIssue::SaveFailed.message()) }
