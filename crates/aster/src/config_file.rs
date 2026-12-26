@@ -17,6 +17,7 @@ pub struct ConfigAccess {
 pub struct SettingsWrites {
     pub revision: u64,
     pub read_revision: u64,
+    saving_raw: bool,
     read: ConfigStatus,
     error: Option<String>,
     batch: Option<SettingsBatch>,
@@ -67,10 +68,18 @@ impl SettingsWrites {
         self.batch.get_or_insert_with(Default::default).clone()
     }
 
-    pub fn begin_raw(&mut self) { self.read_revision += 1; }
+    pub fn begin_raw(&mut self) {
+        self.read_revision += 1;
+        self.saving_raw = true;
+    }
+
+    pub fn saving_raw(&self) -> bool { self.saving_raw }
+
+    pub fn accepts_read(&self, revision: u64) -> bool { self.read_revision == revision && !self.saving_raw }
 
     pub fn finish_raw(&mut self, saved: bool) -> Option<Box<Config>> {
         self.read_revision += 1;
+        self.saving_raw = false;
         if !saved { return None; }
         let refused = self.error.as_ref().and_then(|_| self.batch.as_ref()?.0.lock().unwrap().take().or_else(|| self.unsent.take()));
         self.discard();

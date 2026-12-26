@@ -2,7 +2,7 @@ use super::*;
 
 impl<P: Platform> Handler<P> {
     pub(super) fn save_config(&mut self, text: String, scheme: Option<(&str, Option<&str>)>) {
-        if self.raw_save_pending {
+        if self.writes.saving_raw() {
             self.apply_config(self.config.clone());
             self.show_config_status(ConfigStatus::Saving);
             return;
@@ -48,12 +48,12 @@ impl<P: Platform> Handler<P> {
     }
 
     pub(super) fn retry_settings(&mut self) {
-        if self.raw_save_pending || !self.writes.pending() && self.writes.unsent.is_none() { return self.reload_config(true); }
+        if self.writes.saving_raw() || !self.writes.pending() && self.writes.unsent.is_none() { return self.reload_config(true); }
         self.save_config(self.config.to_text(), None);
     }
 
     pub(super) fn discard_settings(&mut self) {
-        if self.raw_save_pending { return; }
+        if self.writes.saving_raw() { return; }
         self.writes.discard();
         self.reload_config(true);
     }
@@ -156,7 +156,7 @@ impl<P: Platform> Handler<P> {
     }
 
     pub(super) fn save_raw_config(&mut self, id: WindowId, text: String, expected: Option<String>) {
-        let unavailable = if self.raw_save_pending {
+        let unavailable = if self.writes.saving_raw() {
             Some(aster_core::i18n::t("Saving configuration…").into())
         } else if self.config.read_only() {
             Some(self.config.read_only_message())
@@ -171,7 +171,7 @@ impl<P: Platform> Handler<P> {
         }
         let path = self.config_path.clone().unwrap();
         self.writes.begin_raw();
-        self.raw_save_pending = self.secrets.sync_config({
+        let queued = self.secrets.sync_config({
             let events = self.store_events.clone();
             let access = self.config_access.clone();
             move |_| match with_access(&access, |guard| guard.save_raw(&path, expected.as_deref(), &text)) {
@@ -186,7 +186,7 @@ impl<P: Platform> Handler<P> {
                 }
             }
         });
-        if !self.raw_save_pending {
+        if !queued {
             self.writes.finish_raw(false);
             self.reload_config(true);
             if let Some(state) = self.windows.get_mut(&id) {
@@ -301,7 +301,7 @@ impl<P: Platform> Handler<P> {
         use aster_core::sync::{Issue, Operation, Status};
         if operation == Operation::Automatic && !self.sync_view.allows_automatic() { return; }
         if !self.config.sync.ready() || self.sync_requested.is_some() || self.config_startup != ConfigStartup::Ready
-            || self.raw_save_pending || self.phase.restarting() || self.config.read_only() && operation != Operation::List { return; }
+            || self.writes.saving_raw() || self.phase.restarting() || self.config.read_only() && operation != Operation::List { return; }
         let preferences = self.config.sync.clone();
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.sync_requested = Some((preferences.clone(), cancelled.clone()));
@@ -455,7 +455,7 @@ impl<P: Platform> Handler<P> {
     }
 
     pub(super) fn config_read(&mut self, revision: u64, stamp: Option<SystemTime>, source: Result<Option<String>, ()>, config: Result<Box<Config>, ConfigStatus>) {
-        if self.writes.read_revision == revision && !self.raw_save_pending {
+        if self.writes.accepts_read(revision) {
             self.config_stamp = stamp;
             let repaired = self.writes.read(config.as_ref().err().cloned().unwrap_or(ConfigStatus::Valid));
             self.show_config_status(self.writes.status());
@@ -474,13 +474,12 @@ impl<P: Platform> Handler<P> {
     pub(super) fn config_saved(&mut self, revision: u64, error: Option<String>, retry: bool) {
         if self.writes.commit(revision, error) {
             if retry { self.writes.schedule_retry(std::time::Instant::now()); }
-            if !self.raw_save_pending { self.reload_config(true); }
+            if !self.writes.saving_raw() { self.reload_config(true); }
             self.show_config_status(self.writes.status());
         }
     }
 
     pub(super) fn raw_config_saved(&mut self, id: WindowId, result: Result<(String, Box<Config>), String>) {
-        self.raw_save_pending = false;
         let refused = self.writes.finish_raw(result.is_ok());
         match result {
             Ok((text, config)) => {
