@@ -535,19 +535,19 @@ fn a_change_made_over_a_broken_file_is_kept_until_the_file_is_repaired() {
     let mut edited = base.clone();
     edited.terminal.font_size = 20.0;
     let error = access.lock().unwrap().load_document(&path).unwrap().1.unwrap_err();
-    assert!(!writes.read(Some(error.clone())));
+    assert!(!writes.read(ConfigStatus::Unreadable(error.clone())));
     assert_eq!(writes.status(), ConfigStatus::Unreadable(error.clone()));
 
     let batch = writes.begin();
     let failure = batch.save(&access, &path, &mut edited.clone(), "", base.clone()).unwrap_err();
     assert_eq!(fs::read_to_string(&path).unwrap(), broken);
     writes.commit(writes.revision, Some(failure.to_string()));
-    assert!(!writes.read(Some(error)));
+    assert!(!writes.read(ConfigStatus::Unreadable(error)));
     assert!(matches!(writes.status(), ConfigStatus::Unsaved(_)));
 
     fs::write(&path, "version = 2\n[terminal]\nscrollback-lines = 1234\n").unwrap();
-    assert!(writes.read(None), "the failed change has to be saved again");
-    assert!(!writes.read(None), "only the repair itself retries");
+    assert!(writes.read(ConfigStatus::Valid), "the failed change has to be saved again");
+    assert!(!writes.read(ConfigStatus::Valid), "only the repair itself retries");
     let batch = writes.begin();
     batch.save(&access, &path, &mut edited.clone(), "", base).unwrap();
     writes.commit(writes.revision, None);
@@ -596,10 +596,65 @@ fn a_failed_write_is_repeated_once_until_the_next_change() {
         writes.schedule_retry(now);
         assert_eq!(writes.retry_at(), Some(later));
         assert!(!writes.retry_due(now) && writes.retry_due(later));
-        assert!(!writes.retry_due(later));
+        assert!(!writes.retry_due(later) && !writes.repeating());
         writes.begin();
+        assert!(writes.repeating());
         writes.commit(writes.revision, Some("busy".into()));
         writes.schedule_retry(later);
         assert_eq!(writes.retry_at(), None);
     }
+}
+
+#[test]
+fn a_refused_setting_is_written_after_the_file_is_repaired_in_the_editor() {
+    for (raw_font, expected) in [("", 20.0), ("font-size = 17.0\n", 17.0)] {
+        let dir = ConfigDir::new("raw-repair");
+        let path = dir.file();
+        let broken = "version = 2\n[terminal\nscrollback-lines = 1234\n";
+        fs::write(&path, broken).unwrap();
+        let access = std::sync::Mutex::new(ConfigAccess::default());
+        let mut writes = SettingsWrites::default();
+        writes.read(ConfigStatus::Unreadable("broken".into()));
+        let base = Config::default();
+        let mut edited = base.clone();
+        edited.terminal.font_size = 20.0;
+        edited.terminal.cursor_blink = !base.terminal.cursor_blink;
+        let failure = writes.begin().save(&access, &path, &mut edited.clone(), "", base).unwrap_err();
+        writes.commit(writes.revision, Some(failure.to_string()));
+
+        writes.begin_raw();
+        let repaired = format!("version = 2\n[terminal]\nscrollback-lines = 1234\n{raw_font}");
+        let raw = access.lock().unwrap().save_raw(&path, Some(broken), &repaired).unwrap();
+        let base = writes.finish_raw(true).expect("the refused change is handed back");
+        assert_eq!(writes.status(), ConfigStatus::Valid);
+        let mut kept = keep_refused_edits(&base, &edited, &raw).unwrap();
+        writes.begin().save(&access, &path, &mut kept, "", raw).unwrap();
+        let saved = access.lock().unwrap().load(&path).unwrap().terminal;
+        assert_eq!((saved.font_size, saved.cursor_blink, saved.scrollback_lines), (expected, edited.terminal.cursor_blink, 1234));
+        assert!(writes.finish_raw(true).is_none(), "nothing is left to write");
+    }
+}
+
+#[test]
+fn a_missing_file_is_told_apart_from_one_that_blocks_saving() {
+    let dir = ConfigDir::new("missing");
+    let path = dir.file();
+    let mut access = ConfigAccess::default();
+    let mut config = Config::default();
+    config.terminal.font_size = 20.0;
+    let error = access.load_document(&path).unwrap_err();
+    assert_eq!(access.read_failure(&error), ConfigStatus::Missing);
+    access.save_settings(&path, &mut config, "", None).unwrap();
+    assert_eq!(access.load(&path).unwrap().terminal.font_size, 20.0);
+
+    access.cipher = Some(ConfigCipher::try_new("master").unwrap());
+    fs::remove_file(&path).unwrap();
+    let error = access.load_document(&path).unwrap_err();
+    assert!(matches!(access.read_failure(&error), ConfigStatus::Unreadable(_)));
+    assert!(access.save_settings(&path, &mut config, "", None).is_err() && !path.exists());
+
+    let mut writes = SettingsWrites::default();
+    writes.read(ConfigStatus::Unreadable("broken".into()));
+    writes.commit(0, Some("refused".into()));
+    assert!(writes.read(ConfigStatus::Missing), "a refused change can be written once the broken file is gone");
 }

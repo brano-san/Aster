@@ -118,3 +118,29 @@ fn the_notice_is_operated_from_the_keyboard_and_keeps_keys_from_the_shell() {
     key(&mut a, Key::Escape, Mods::NONE);
     assert!(a.shown_config_notice().is_none() && a.terminal_has_focus());
 }
+
+#[test]
+fn a_dismissed_notice_returns_when_another_change_is_refused() {
+    let (mut a, mut gfx) = app();
+    for (status, returns) in [(ConfigStatus::Unsaved("denied".into()), true), (ConfigStatus::Unreadable("broken".into()), false)] {
+        a.set_config_status(status.clone());
+        a.frame(&mut gfx, true);
+        press(&mut a, Button::Dismiss);
+        a.set_config_status(status.clone());
+        assert!(a.shown_config_notice().is_none(), "the same state read again stays quiet");
+        a.set_config_status(ConfigStatus::Saving);
+        a.set_config_status(status);
+        assert_eq!(a.shown_config_notice().is_some(), returns);
+    }
+}
+
+#[test]
+fn a_missing_file_does_not_claim_that_settings_are_lost() {
+    let (mut a, mut gfx) = app();
+    a.set_config_status(ConfigStatus::Missing);
+    a.frame(&mut gfx, true);
+    let notice = a.shown_config_notice().unwrap();
+    assert_eq!((notice.title(), notice.text().as_str()), (t("The config file is missing"), t(MISSING)));
+    a.set_config_status(ConfigStatus::Valid);
+    assert!(a.shown_config_notice().is_none());
+}

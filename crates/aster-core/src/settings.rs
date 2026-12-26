@@ -1053,6 +1053,7 @@ impl App {
             Control::ReadOnly(Info::ConfigStatus) => return match &self.config_status {
                 ConfigStatus::Unreadable(error) | ConfigStatus::Unsaved(error) => error,
                 ConfigStatus::Saving => t("Saving configuration…"),
+                ConfigStatus::Missing => t(crate::config_notice::MISSING),
                 _ if self.invalid_quick_pattern.is_some() => return tf("Invalid quick select pattern: {pattern}", &[("pattern", self.invalid_quick_pattern.as_deref().unwrap_or_default())]),
                 _ if !self.config.hotkeys.misplaced_is_empty() => return self.config.hotkeys.reporting_warnings().collect::<Vec<_>>().join("\n"),
                 ConfigStatus::Valid => t("The config file is valid"),

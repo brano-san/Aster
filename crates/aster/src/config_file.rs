@@ -46,6 +46,13 @@ impl SettingsBatch {
     }
 }
 
+pub fn keep_refused_edits(base: &Config, edited: &Config, raw: &Config) -> Result<Config, String> {
+    let (mut edited, mut raw) = (edited.clone(), raw.clone());
+    crate::settings_merge::align(base, &mut edited, &mut raw);
+    let merged = aster_core::sync::rebase_settings(base, &edited, &raw)?;
+    aster_core::sync::rebase_settings(base, &raw, &merged)
+}
+
 const RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(3);
 
 pub fn worth_retrying(error: &io::Error) -> bool {
@@ -62,12 +69,13 @@ impl SettingsWrites {
 
     pub fn begin_raw(&mut self) { self.read_revision += 1; }
 
-    pub fn finish_raw(&mut self, saved: bool) {
+    pub fn finish_raw(&mut self, saved: bool) -> Option<Box<Config>> {
         self.read_revision += 1;
-        if saved {
-            self.discard();
-            self.read = ConfigStatus::Valid;
-        }
+        if !saved { return None; }
+        let refused = self.error.as_ref().and_then(|_| self.batch.as_ref()?.0.lock().unwrap().take().or_else(|| self.unsent.take()));
+        self.discard();
+        self.read = ConfigStatus::Valid;
+        refused
     }
 
     pub fn discard(&mut self) {
@@ -93,6 +101,8 @@ impl SettingsWrites {
         due
     }
 
+    pub fn repeating(&self) -> bool { self.retry == Retry::Spent }
+
     pub fn pending(&self) -> bool { self.batch.is_some() }
 
     pub fn commit(&mut self, revision: u64, error: Option<String>) -> bool {
@@ -102,9 +112,10 @@ impl SettingsWrites {
         true
     }
 
-    pub fn read(&mut self, error: Option<String>) -> bool {
-        let repaired = error.is_none() && self.error.is_some() && matches!(self.read, ConfigStatus::Unreadable(_));
-        self.read = error.map_or(ConfigStatus::Valid, ConfigStatus::Unreadable);
+    pub fn read(&mut self, status: ConfigStatus) -> bool {
+        let writable = |status: &ConfigStatus| !matches!(status, ConfigStatus::Unreadable(_));
+        let repaired = self.error.is_some() && !writable(&self.read) && writable(&status);
+        self.read = status;
         repaired
     }
 
@@ -304,6 +315,11 @@ impl ConfigAccess {
         let text = self.plain_text(&disk)?.into_owned();
         let config = self.parse_document(path, &text);
         Ok((text, config))
+    }
+
+    pub fn read_failure(&self, error: &io::Error) -> ConfigStatus {
+        if error.kind() == io::ErrorKind::NotFound && self.cipher.is_none() && !self.skipped { ConfigStatus::Missing }
+        else { ConfigStatus::Unreadable(aster_core::i18n::io_error(error)) }
     }
 
     pub fn load(&self, path: &Path) -> io::Result<Config> {

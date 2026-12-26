@@ -12,15 +12,18 @@ pub enum ConfigStatus {
     Unchecked,
     Valid,
     Saving,
+    Missing,
     Unreadable(String),
     Unsaved(String),
 }
+
+pub(crate) const MISSING: &str = "A new file with the current settings is created the next time you change a setting.";
 
 impl ConfigStatus {
     pub fn error(&self) -> Option<&str> {
         match self {
             Self::Unreadable(error) | Self::Unsaved(error) => Some(error),
-            Self::Unchecked | Self::Valid | Self::Saving => None,
+            Self::Unchecked | Self::Valid | Self::Saving | Self::Missing => None,
         }
     }
 }
@@ -65,7 +68,11 @@ pub(crate) struct Geometry {
 
 impl Notice {
     pub fn title(&self) -> &'static str {
-        if matches!(self.status, ConfigStatus::Unsaved(_)) { t("Settings were not saved") } else { t("The config file could not be read") }
+        match self.status {
+            ConfigStatus::Unsaved(_) => t("Settings were not saved"),
+            ConfigStatus::Missing => t("The config file is missing"),
+            _ => t("The config file could not be read"),
+        }
     }
 
     pub fn buttons(&self) -> &'static [Button] {
@@ -73,6 +80,7 @@ impl Notice {
     }
 
     pub fn text(&self) -> String {
+        if self.status == ConfigStatus::Missing { return t(MISSING).to_owned(); }
         let error = self.status.error().unwrap_or_default();
         if matches!(self.status, ConfigStatus::Unsaved(_)) { return error.to_owned(); }
         format!("{error}\n{}", t("Changes to settings are not saved until the file is fixed."))
@@ -81,8 +89,9 @@ impl Notice {
 
 impl App {
     pub fn set_config_status(&mut self, status: ConfigStatus) {
-        if status.error().is_some() {
-            if self.config_notice.as_ref().is_none_or(|notice| notice.status != status) {
+        if status.error().is_some() || status == ConfigStatus::Missing {
+            let refused_again = self.config_status == ConfigStatus::Saving && matches!(status, ConfigStatus::Unsaved(_));
+            if self.config_notice.as_ref().is_none_or(|notice| notice.status != status || refused_again && notice.dismissed) {
                 self.config_notice = Some(Notice { status: status.clone(), dismissed: false, focus: None, opened_at: self.clock(), lines: Vec::new(), widths: Vec::new() });
             }
         } else if status != ConfigStatus::Saving {

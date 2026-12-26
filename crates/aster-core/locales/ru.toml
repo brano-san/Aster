@@ -29,6 +29,8 @@
 "Unknown keys are kept but do nothing: {keys}" = "Неизвестные ключи сохраняются, но не действуют: {keys}"
 "The configuration is valid" = "Настройки корректны"
 "The config file could not be read" = "Не удалось прочитать файл настроек"
+"The config file is missing" = "Файл настроек отсутствует"
+"A new file with the current settings is created the next time you change a setting." = "Новый файл с текущими настройками будет создан при следующем изменении любой настройки."
 "Changes to settings are not saved until the file is fixed." = "Изменения настроек не сохраняются, пока файл не исправлен."
 "Settings were not saved" = "Настройки не сохранены"
 "Open the config file" = "Открыть файл настроек"

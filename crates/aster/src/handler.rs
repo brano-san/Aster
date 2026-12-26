@@ -119,7 +119,7 @@ enum StoreEvent {
     VaultAccess(WindowId, AccessPrompt),
     ConfigEncryption(bool),
     ConfigOpened(WindowId, u64, Result<Box<Config>, VaultIssue>),
-    Config(u64, Option<SystemTime>, Result<Option<String>, ()>, Result<Box<Config>, String>),
+    Config(u64, Option<SystemTime>, Result<Option<String>, ()>, Result<Box<Config>, ConfigStatus>),
     ConfigStatus(u64, Option<String>, bool),
     StartMenuShortcut(Option<WindowId>, Result<bool, aster_platform::PlatformError>),
     InstallationError(WindowId, std::io::Error),
@@ -863,6 +863,7 @@ impl<P: Platform> Handler<P> {
         self.apply_config(config.clone());
         if self.config_startup != ConfigStartup::Ready { return; }
         let batch = self.writes.begin();
+        if !self.writes.repeating() { self.show_config_status(ConfigStatus::Saving); }
         let events = self.store_events.clone();
         let revision = self.writes.revision;
         let path = self.config_path.clone();
@@ -1058,7 +1059,7 @@ impl<P: Platform> Handler<P> {
         }
     }
 
-    pub fn report_config_error(&mut self, error: String) { self.writes.read(Some(error)); }
+    pub fn report_config_error(&mut self, error: String) { self.writes.read(ConfigStatus::Unreadable(error)); }
 
     fn show_config_status(&mut self, status: ConfigStatus) {
         for state in self.windows.values_mut() {
@@ -1230,23 +1231,24 @@ impl<P: Platform> Handler<P> {
             if !force && stamp.is_some() && stamp == previous {
                 return None;
             }
-            match with_access(&access, |guard| guard.load_document(&path)) {
+            let mut failure = None;
+            match with_access(&access, |guard| guard.load_document(&path).inspect_err(|error| failure = Some(guard.read_failure(error)))) {
                 Ok((text, config)) => {
                     let includes = crate::config_file::watched_includes(&path, &text);
                     let _ = watch.send(includes);
                     let vault = config.as_ref().ok().map(|config| (config.vault.sealed.clone(), config.vault.remember_minutes));
-                    events.post(StoreEvent::Config(revision, stamp, Ok(Some(text)), config.map(Box::new)));
+                    events.post(StoreEvent::Config(revision, stamp, Ok(Some(text)), config.map(Box::new).map_err(ConfigStatus::Unreadable)));
                     vault
                 }
                 Err(e) => {
                     tracing::error!("could not load {}: {}", path.display(), e.kind());
                     let source = if e.kind() == std::io::ErrorKind::NotFound { Ok(None) } else { Err(()) };
-                    events.post(StoreEvent::Config(revision, stamp, source, Err(aster_core::i18n::io_error(&e))));
+                    events.post(StoreEvent::Config(revision, stamp, source, Err(failure.unwrap_or_else(|| ConfigStatus::Unreadable(aster_core::i18n::io_error(&e))))));
                     None
                 }
             }
         }), move || retry.post(StoreEvent::ConfigChanged)) {
-            self.writes.read(Some(aster_core::i18n::t("The config file could not be read").into()));
+            self.writes.read(ConfigStatus::Unreadable(aster_core::i18n::t("The config file could not be read").into()));
             self.show_config_status(self.writes.status());
         }
     }
@@ -2784,7 +2786,7 @@ impl<P: Platform> Handler<P> {
                 StoreEvent::Config(revision, stamp, source, config) => {
                     if self.writes.read_revision == revision && !self.raw_save_pending {
                         self.config_stamp = stamp;
-                        let repaired = self.writes.read(config.as_ref().err().cloned());
+                        let repaired = self.writes.read(config.as_ref().err().cloned().unwrap_or(ConfigStatus::Valid));
                         self.show_config_status(self.writes.status());
                         if let Ok(config) = config {
                             if !self.writes.pending() && *config != self.config {
@@ -2866,9 +2868,10 @@ impl<P: Platform> Handler<P> {
                 }
                 StoreEvent::RawConfigSaved(id, result) => {
                     self.raw_save_pending = false;
-                    self.writes.finish_raw(result.is_ok());
+                    let refused = self.writes.finish_raw(result.is_ok());
                     match result {
                         Ok((text, config)) => {
+                            let kept = refused.and_then(|base| crate::config_file::keep_refused_edits(&base, &self.config, &config).ok());
                             self.config_stamp = None;
                             self.apply_config(*config);
                             self.show_config_status(self.writes.status());
@@ -2879,6 +2882,7 @@ impl<P: Platform> Handler<P> {
                                     state.app.set_config_editor_source(Ok(Some(text.clone())));
                                 }
                             }
+                            if let Some(kept) = kept.filter(|kept| *kept != self.config) { self.save_config(kept.to_text(), None); }
                         }
                         Err(error) => {
                             if let Some(state) = self.windows.get_mut(&id) {
