@@ -179,6 +179,8 @@ pub(crate) struct Marks {
     pub(crate) command_visits: usize,
     #[cfg(test)]
     pub(crate) anchor_visits: usize,
+    #[cfg(test)]
+    pub(crate) reflow_visits: usize,
     command_bytes: usize,
     pub(crate) prompt_serial: u64,
     base: i64,
@@ -498,7 +500,7 @@ impl Marks {
         } else {
             None
         };
-        let cursor = if size.cols != term.columns() { self.wide_line_cursor(term) } else { None };
+        let cursor = if size.cols != term.columns() { self.anchored_cursor(term) } else { None };
         if !self.positions_present() && selection.is_none() && cursor.is_none() {
             resize_below_cursor(term, size);
             return;
@@ -517,10 +519,12 @@ impl Marks {
         }
     }
 
-    fn wide_line_cursor(&self, term: &Term<Listener>) -> Option<Position> {
+    fn anchored_cursor(&self, term: &Term<Listener>) -> Option<Position> {
         let grid = term.grid();
         let Point { line, column } = grid.cursor.point;
         let end = column.0 + usize::from(grid.cursor.input_needs_wrap);
+        let position = Position { row: self.base + i64::from(line.0), column: end };
+        if end < grid[line].line_length().0 { return Some(position); }
         let mut row = line;
         let mut before = (end + 1).min(term.columns());
         while !grid[row][..Column(before)].iter().any(|cell| cell.flags.contains(Flags::WIDE_CHAR)) {
@@ -528,7 +532,7 @@ impl Marks {
             if row < term.topmost_line() || !grid[row][term.last_column()].flags.contains(Flags::WRAPLINE) { return None; }
             before = term.columns();
         }
-        Some(Position { row: self.base + i64::from(line.0), column: end })
+        Some(position)
     }
 
     fn reflow_marks(&mut self, term: &mut Term<Listener>, size: Size, selection: Option<[Position;2]>, cursor: Option<Position>) {
@@ -565,6 +569,7 @@ impl Marks {
         }
         cells.sort_unstable_by_key(|item| item.0);
         let mut markers = HashMap::with_capacity(cells.len());
+        let mut inner = 0;
         let mut start = 0;
         for group in cells.chunk_by(|a,b| a.0 == b.0) {
             let (line,col) = group[0].0;
@@ -574,19 +579,24 @@ impl Marks {
             let original = cell.extra.clone();
             cell.push_zerowidth('\0');
             let key = cell.extra.as_ref().map(Arc::as_ptr).unwrap();
-            markers.insert(key, (original, positions));
+            let leading = group.iter().any(|(_,p,_)| p.column == 0 && self.pem.contains_key(&p.row));
+            inner += usize::from(!leading);
+            markers.insert(key, (original, positions, leading));
         }
-        let columns = if self.pem.len() == markers.len() && cells.iter().all(|&((_,col),_,_)| col == 0) { 1 } else { size.cols };
         let mut anchors = HashMap::with_capacity(cells.len());
         term.resize(size);
         let grid = term.grid_mut();
         let oldest = -(grid.history_size() as i32);
         let rows = grid.screen_lines() as i32;
-        for line in (oldest..rows).map(Line) {
+        for line in (oldest..rows).rev().map(Line) {
             if markers.is_empty() { break; }
+            let columns = if inner == 0 { 1 } else { size.cols };
+            #[cfg(test)]
+            { self.reflow_visits += columns; }
             for col in 0..columns {
                 let key = grid[line][Column(col)].extra.as_ref().map(Arc::<CellExtra>::as_ptr);
-                let Some((original, positions)) = key.and_then(|key| markers.remove(&key)) else { continue };
+                let Some((original, positions, leading)) = key.and_then(|key| markers.remove(&key)) else { continue };
+                inner -= usize::from(!leading);
                 grid[line][Column(col)].extra = original;
                 for &(_,old,after) in &cells[positions] {
                     anchors.insert(old, Position { row: self.base + i64::from(line.0), column: (col + after).min(size.cols) });

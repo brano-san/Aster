@@ -143,22 +143,23 @@ fn image_in_the_input_line_moves_the_input_end() {
 }
 
 #[test]
-fn a_resized_cursor_stays_on_its_cell_in_a_line_with_wide_characters() {
+fn a_resized_cursor_stays_on_its_cell() {
     let mut bad = Vec::new();
-    for back in 0..8 { for spaces in [0, 2] { for (from, to) in (3..13).flat_map(|from| (3..13).map(move |to| (from, to))) {
+    for (text, up) in [("a界b界cdef", ""), ("abcdefghijk", ""), ("abcdefghijk", "\x1b[A"), ("abcdefghijk", "\x1b[2A")] { for back in 0..8 { for spaces in [0, 2] { for (from, to) in (3..13).flat_map(|from| (3..13).map(move |to| (from, to))) {
         let mut t = plain(from, 8, 100);
         t.feed(&b"\r\n".repeat(7));
-        t.feed("a界b界cdef".as_bytes());
+        t.feed(text.as_bytes());
         t.feed(&b"  "[..spaces]);
         let under = |t: &Terminal| { let p = t.term.grid().cursor.point; (t.term.grid()[p].c, t.term.grid()[p].flags.contains(Flags::WIDE_CHAR)) };
         let start = t.term.grid().cursor.point;
         t.feed("\x08".repeat(back).as_bytes());
         if t.term.grid().cursor.point.line != start.line || back == 0 { continue; }
+        t.feed(up.as_bytes());
         let before = under(&t);
         if before.0 == ' ' { continue; }
         t.resize(Size::new(to, 8));
-        if under(&t) != before { bad.push(format!("{back} {spaces} {from} -> {to}: {before:?} {:?}", under(&t))); }
-    } } }
+        if under(&t) != before { bad.push(format!("{text}{up:?} {back} {spaces} {from} -> {to}: {before:?} {:?}", under(&t))); }
+    } } } }
     assert!(bad.is_empty(), "{bad:#?}");
 }
 
@@ -169,5 +170,34 @@ fn text_inserted_before_a_wide_character_at_the_edge_stays_whole() {
         let start = if before.starts_with('a') { "\x1b[1;2H" } else { "\r" };
         t.feed(format!("{before}{start}\x1b[4h{inserted}").as_bytes());
         assert_eq!(t.screen_text().lines().next().unwrap().trim_end(), expected, "{inserted} into {before}");
+    }
+}
+
+#[test]
+fn a_program_writes_into_the_same_cell_after_the_width_changes() {
+    let mut bad = Vec::new();
+    for (text, step, from, to, expected) in [("abcd@xxxxx", "\x1b[A\x1b[5G", 5, 4, "abcdZxxxxx"), ("babbcaaccabcbacbcb@xxx", "\x1b[A\x1b[9G", 10, 3, "acbcbZxxx"), ("abcdef", "", 5, 9, "abcdefZ"), ("abcdefgh", "\x1b[2G", 4, 10, "abcdeZgh")] {
+        let mut t = plain(from, 12, 100);
+        t.feed(b"$ ls\r\n");
+        t.feed(text.as_bytes());
+        t.feed(step.as_bytes());
+        t.resize(Size::new(to, 12));
+        t.feed(b"Z");
+        let shown = t.screen_text().replace('\n', "");
+        if !shown.ends_with(expected) { bad.push(format!("{text} {from} -> {to}: {shown}")); }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+#[test]
+fn a_cursor_alone_is_found_without_a_walk_through_the_history() {
+    for (checkpoint, limit) in [(false, 20 * 8), (true, 20 * 8 + 600)] {
+        let mut t = plain(40, 8, 5000);
+        t.feed(&b"line\r\n".repeat(500));
+        if checkpoint { t.record_pem_checkpoint(-400, false); }
+        t.feed(b"abcdefghijk\x1b[3G");
+        t.resize(Size::new(20, 8));
+        assert!((1..=limit).contains(&t.marks.reflow_visits), "{checkpoint} {}", t.marks.reflow_visits);
+        assert_eq!(t.term.grid().cursor.point.column.0, 2);
     }
 }
