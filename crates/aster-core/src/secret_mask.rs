@@ -16,20 +16,41 @@ const PATTERNS: &[&str] = &[
 ];
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
-pub struct PemState(bool);
+enum Key { #[default] Outside, Assumed, Inside }
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub struct PemState(Key);
 
 pub(crate) const SCAN_LIMIT: usize = 2000;
 const CHECKPOINT_INTERVAL: usize = 128;
+const OPENING_LINES: usize = 256;
+const OPENING_BYTES: usize = 32 * 1024;
+const KEY_WIDTH: usize = 24;
+const LABEL_END: &str = "PRIVATE KEY-----";
+
+fn key_text(line: &str) -> bool {
+    !line.is_empty() && line.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'+' | b'='))
+}
+
+fn key_heading(line: &str) -> bool {
+    LABEL_END.ends_with(line) || line.ends_with(LABEL_END) || line.starts_with("Proc-Type: ") || line.starts_with("DEK-Info: ")
+}
+
+fn key_boundary(line: &str, marker: &str) -> bool {
+    line.strip_prefix(marker).and_then(|s| s.strip_suffix(LABEL_END))
+        .is_some_and(|kind| kind.bytes().all(|b| b.is_ascii_uppercase() || b == b' '))
+}
 
 fn scan_history(vt: &aster_vt::Terminal, target: i32, budget: usize, mut record: impl FnMut(i32, bool)) -> Option<PemState> {
-    let (mut row, inside) = vt.pem_checkpoint(target);
-    let mut pem = PemState(inside);
+    let (mut row, mut pem) = PemState::before(vt, target);
     let mut text = String::new();
     for step in 1..=budget {
         if row >= target { break; }
         row = vt.read_logical_text(row, &mut text);
         pem.observe(&text);
-        if step % CHECKPOINT_INTERVAL == 0 || step == budget { record(row, pem.0); }
+        if step % CHECKPOINT_INTERVAL == 0 || step == budget {
+            if let Some(inside) = pem.known() { record(row, inside); }
+        }
     }
     (row >= target).then_some(pem)
 }
@@ -69,10 +90,7 @@ fn saved_prefix(vt: &aster_vt::Terminal, lines: &[String], initial: PemState) ->
                 first = vt.logical_start(first - 1);
             }
             if first == top { return initial; }
-            let (mut current, mut pem) = if initial.0 { (top, initial) } else {
-                let (at, inside) = vt.pem_checkpoint(first);
-                (at, PemState(inside))
-            };
+            let (mut current, mut pem) = if initial == PemState::unknown() { (top, initial) } else { PemState::before(vt, first) };
             while current < first {
                 current = vt.read_logical_text(current, &mut text);
                 pem.observe(&text);
@@ -85,28 +103,59 @@ fn saved_prefix(vt: &aster_vt::Terminal, lines: &[String], initial: PemState) ->
 }
 
 fn copy_state(vt: &aster_vt::Terminal, row: i32) -> PemState {
-    preview_state(vt, row).unwrap_or(PemState(true))
+    preview_state(vt, row).unwrap_or(PemState::unknown())
 }
 
 #[cfg(test)]
 thread_local! { static VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
 impl PemState {
-    pub(crate) fn unknown() -> Self { Self(true) }
+    pub(crate) fn unknown() -> Self { Self(Key::Inside) }
 
-    pub(crate) fn checkpoint(inside: bool) -> Self { Self(inside) }
+    fn known(self) -> Option<bool> { (self.0 != Key::Assumed).then_some(self.0 == Key::Inside) }
+
+    fn opening(lines: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
+        let mut remaining = OPENING_BYTES;
+        let mut previous = 0;
+        let mut shaped = false;
+        for (index, line) in lines.into_iter().enumerate() {
+            let line = line.as_ref().trim();
+            if index == OPENING_LINES || line.len() > remaining { return Self::default(); }
+            remaining -= line.len();
+            if key_boundary(line, "-----END ") { return Self(Key::Assumed); }
+            if key_text(line) {
+                let mixed = line.bytes().any(|b| b.is_ascii_uppercase()) && line.bytes().any(|b| b.is_ascii_lowercase()) && line.bytes().any(|b| b.is_ascii_digit());
+                shaped |= mixed && line.len() >= KEY_WIDTH && line.len() == previous;
+                previous = if mixed { line.len() } else { 0 };
+            } else if !key_heading(line) || key_boundary(line, "-----BEGIN ") { break; }
+        }
+        Self(if shaped { Key::Assumed } else { Key::Outside })
+    }
+
+    pub(crate) fn before(vt: &aster_vt::Terminal, row: i32) -> (i32, Self) {
+        let (start, inside) = vt.pem_checkpoint(row);
+        if let Some(inside) = inside { return (start, Self(if inside { Key::Inside } else { Key::Outside })); }
+        let version = vt.buffer_version();
+        let rows = (OPENING_BYTES / vt.size().cols).max(1);
+        let mut next = start;
+        let pem = Self::opening(std::iter::from_fn(|| {
+            let fragment = vt.buffer_fragment(version, next, rows, (next, 0)..(next, 0))?;
+            next = fragment.line.last + 1;
+            (!fragment.wraps).then_some(fragment.line.text)
+        }));
+        (start, pem)
+    }
 
     pub fn observe(&mut self, line: &str) -> Option<Range<usize>> {
         #[cfg(test)]
         VISITS.with(|n| n.set(n.get() + 1));
         let trimmed = line.trim();
-        let boundary = |marker| trimmed.strip_prefix(marker).and_then(|s| s.strip_suffix("PRIVATE KEY-----"))
-            .is_some_and(|kind| kind.bytes().all(|b| b.is_ascii_uppercase() || b == b' '));
-        if boundary("-----BEGIN ") {
-            self.0 = true;
-        } else if self.0 && boundary("-----END ") {
-            self.0 = false;
-        } else if !self.0 || trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'+' | b'=')) {
+        if key_boundary(trimmed, "-----BEGIN ") {
+            self.0 = Key::Inside;
+        } else if self.0 != Key::Outside && key_boundary(trimmed, "-----END ") {
+            self.0 = Key::Outside;
+        } else if self.0 == Key::Outside || !key_text(trimmed) {
+            if self.0 == Key::Assumed && !key_heading(trimmed) { self.0 = Key::Outside; }
             return None;
         }
         let start = line.len() - line.trim_start().len();
@@ -321,7 +370,7 @@ impl Patterns {
         if count >= (end - top + 1) as usize {
             drop(vt);
             let text = Self::buffer_text(terminal);
-            return self.redact_tail(&text, count, PemState::default());
+            return self.redact_tail(&text, count, PemState::opening(text.split('\n')));
         }
         let mut lines = Vec::new();
         let mut needed = count;
@@ -716,9 +765,7 @@ impl Capture {
             self.next = first;
             if first > vt.buffer_lines().0 && from - first == rows as i32 { return false; }
             self.first = Some(first);
-            let (at, inside) = vt.pem_checkpoint(first);
-            self.next = at;
-            self.pem = PemState(inside);
+            (self.next, self.pem) = PemState::before(vt, first);
         }
         let first = self.first.unwrap();
         let end = if screen { bottom } else { first };
@@ -740,7 +787,7 @@ impl Capture {
             if history {
                 self.pem.observe(&line.text);
                 if self.next - checkpoint >= CHECKPOINT_INTERVAL as i32 || self.next == first || rows == 0 || bytes == 0 {
-                    vt.record_pem_checkpoint(self.next, self.pem.0);
+                    if let Some(inside) = self.pem.known() { vt.record_pem_checkpoint(self.next, inside); }
                     checkpoint = self.next;
                 }
             } else {

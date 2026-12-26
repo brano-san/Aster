@@ -191,8 +191,8 @@ impl Cache {
                     state = reader.advance(row, line.first, pem, usize::MAX)?;
                 }
             } else {
-                let (at, inside) = reader.read(|vt| vt.pem_checkpoint(line.first))?;
-                state = reader.advance(at, line.first, PemState::checkpoint(inside), crate::secret_mask::SCAN_LIMIT)?;
+                let (at, pem) = reader.read(|vt| PemState::before(vt, line.first))?;
+                state = reader.advance(at, line.first, pem, crate::secret_mask::SCAN_LIMIT)?;
             }
             let pem = state.as_mut().map_or_else(|| PemState::unknown().observe(&line.text), |pem| pem.observe(&line.text));
             cursor = Some(line.last + 1);

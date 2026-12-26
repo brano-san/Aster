@@ -669,11 +669,11 @@ impl Terminal {
         *self.term.grid_mut() = alt;
     }
 
-    pub fn pem_checkpoint(&self, row: i32) -> (i32, bool) {
-        if self.mode().contains(TermMode::ALT_SCREEN) { return (0, false); }
+    pub fn pem_checkpoint(&self, row: i32) -> (i32, Option<bool>) {
+        if self.mode().contains(TermMode::ALT_SCREEN) { return (0, None); }
         let target = self.marks.base + i64::from(row);
-        self.marks.pem.range(..=target).next_back().map_or((self.term.topmost_line().0, false),
-            |(&at, &inside)| ((at - self.marks.base) as i32, inside))
+        self.marks.pem.range(..=target).next_back().map_or((self.term.topmost_line().0, None),
+            |(&at, &inside)| ((at - self.marks.base) as i32, Some(inside)))
     }
 
     pub fn record_pem_checkpoint(&mut self, row: i32, inside: bool) {

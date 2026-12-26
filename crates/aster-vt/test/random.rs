@@ -2,6 +2,8 @@
 pub struct Random(u64);
 
 impl Random {
+    pub fn new(seed: u64) -> Self { Self(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15)) }
+
     pub fn below(&mut self, limit: usize) -> usize {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
@@ -27,6 +29,6 @@ pub fn rounds(default: u64, test: impl Fn(&mut Random)) {
     });
     for seed in seeds {
         let _seed = Seed(seed);
-        test(&mut Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15)));
+        test(&mut Random::new(seed));
     }
 }

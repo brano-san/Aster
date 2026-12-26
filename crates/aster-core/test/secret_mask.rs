@@ -559,3 +559,177 @@ fn saved_metadata_cleaner_runs_unlocked_and_rejects_changed_prefix() {
     assert!(state == PemState::unknown());
     assert!(!lines.join("").contains("later"));
 }
+
+#[path = "../../aster-vt/test/random.rs"]
+mod random;
+
+fn masked_cells(screen: &Screen, vt: &Terminal) -> Vec<String> {
+    let size = vt.size();
+    (0..size.rows).map(|line| {
+        let mut row = vec!['.'; size.cols];
+        for hit in screen.row(line) { for col in hit.columns.clone() { row[col] = '#'; } }
+        row.into_iter().collect()
+    }).collect()
+}
+
+fn logical_lines(vt: &Terminal) -> Vec<String> {
+    let (mut row, last) = vt.buffer_lines();
+    let mut lines = Vec::new();
+    while row <= last {
+        let mut text = String::new();
+        row = vt.read_logical_text(row, &mut text);
+        lines.push(text);
+    }
+    lines
+}
+
+fn full_pass(vt: &Terminal, patterns: &Patterns) -> Vec<String> {
+    let size = vt.size();
+    let top = -(vt.display_offset() as i32);
+    let mut rows = vec![vec!['.'; size.cols]; size.rows];
+    let (mut row, last) = vt.buffer_lines();
+    let mut pem = PemState::default();
+    while row <= last {
+        let line = vt.logical_line_at(row).unwrap();
+        for span in patterns.spans(&line.text, &mut pem) {
+            for cell in line.cells.iter().filter(|c| c.bytes.start < span.end && span.start < c.bytes.end) {
+                if let Some(target) = usize::try_from(cell.row - top).ok().and_then(|r| rows.get_mut(r)) { for col in cell.columns.clone() { target[col] = '#'; } }
+            }
+        }
+        row = line.last + 1;
+    }
+    rows.into_iter().map(|r| r.into_iter().collect()).collect()
+}
+
+fn secret_output(random: &mut random::Random, size: Size) -> String {
+    let words = ["-----BEGIN PRIVATE KEY-----\r\n", "-----BEGIN PRIVATE KEY-----\r\n", "-----END PRIVATE KEY-----\r\n", "YWJj\r\n", "YWJjZA==\r\n", "YWJjYWJjYWJjYWJjYWJjYWJj\r\n", "token=abcdef", "token=界b", "token=", "xoxb-abcdefghijk ", "plain text", " ", "\r\n", "\r\n", "-----BEGIN ", "PRIVATE KEY-----", "a", "e\u{301}"];
+    let controls = ["\x1b[2J", "\x1b[J", "\x1b[K", "\x1b[1K", "\x1b[?1049h", "\x1b[?1049l", "\x1b[?1049l", "\x1bM", "\x1b[L", "\x1b[M", "\x1b[S", "\x1b[T", "\x1b[P", "\x1b[@", "\x1b[r", "\x1b[3J", "\x1b[2;4r", "\r", "\x08", "\x1b[?2026h", "\x1b[?2026l"];
+    match random.below(10) {
+        0..=6 => (0..1 + random.below(4)).map(|_| *random.pick(&words)).collect(),
+        7 => format!("\x1b[{};{}H", 1 + random.below(size.rows), 1 + random.below(size.cols)),
+        _ => (*random.pick(&controls)).into(),
+    }
+}
+
+#[test]
+fn random_screens_hide_the_same_cells_as_a_full_pass() {
+    let patterns = Patterns::compile(&[]).0;
+    random::rounds(300, |random| {
+        let size = |random: &mut random::Random| Size::new(6 + random.below(40), 1 + random.below(8));
+        let scrollback = *random.pick(&[0, 3, 5000, 5000]);
+        let mut whole = scrollback == 5000;
+        let mut vt = Terminal::new(size(random), Options { scrollback, ..Options::default() }, Arc::new(|_| {}));
+        let mut screen = Screen::default();
+        let mut log = Vec::new();
+        for _ in 0..40 {
+            let note = match random.below(12) {
+                0 => { let s = size(random); vt.resize(s); format!("{s:?}") }
+                1 | 2 => { let d = random.below(9) as i32 - 3; vt.scroll(aster_vt::Scroll::Delta(d)); format!("scroll {d}") }
+                3 if random.below(4) == 0 => { vt.finish_sync(); "finish".into() }
+                _ => { let text = secret_output(random, vt.size()); whole &= text != "\x1b[3J"; vt.feed(text.as_bytes()); format!("{text:?}") }
+            };
+            log.push(note);
+            if random.below(3) == 0 { continue; }
+            screen.refresh(&mut vt, &patterns);
+            log.push("frame".into());
+            for _ in 0..50 { if !screen.pending { break; } screen.refresh(&mut vt, &patterns); }
+            assert!(!screen.pending);
+            let shown = masked_cells(&screen, &vt);
+            let mut fresh = Screen::default();
+            fresh.refresh(&mut vt, &patterns);
+            assert_eq!(shown, masked_cells(&fresh, &vt), "fresh after {log:#?}\n{}", vt.debug_dump());
+            let start = PemState::opening(logical_lines(&vt));
+            if whole && start == PemState::default() { assert_eq!(shown, full_pass(&vt, &patterns), "full after {log:#?}\n{}", vt.debug_dump()); }
+        }
+    });
+}
+
+fn key_screen(scrollback: usize) -> (Terminal, Patterns, Screen) {
+    let mut vt = Terminal::new(Size::new(40, 6), Options { scrollback, ..Options::default() }, Arc::new(|_| {}));
+    let patterns = Patterns::compile(&[]).0;
+    let mut screen = Screen::default();
+    vt.feed(b"$ cat key\r\n-----BEGIN PRIVATE KEY-----\r\n");
+    for i in 0..12 { vt.feed(format!("MIIEvQIBADANBgkqhkiG9w0BAQ{i:02}\r\n").as_bytes()); }
+    screen.refresh(&mut vt, &patterns);
+    (vt, patterns, screen)
+}
+
+#[test]
+fn a_key_on_the_screen_stays_hidden_after_the_history_is_cleared() {
+    let mut lost = false;
+    for clear in [None, Some(&b"\x1b[3J"[..])] {
+        let (mut vt, patterns, mut screen) = key_screen(5000);
+        let before = masked_cells(&screen, &vt);
+        assert!(before[0].starts_with("####"), "{before:?}");
+        match clear { Some(bytes) => vt.feed(bytes), None => vt.clear_history() }
+        screen.refresh(&mut vt, &patterns);
+        lost |= !masked_cells(&screen, &vt)[0].starts_with("####");
+    }
+    assert!(!lost);
+}
+
+#[test]
+fn a_key_stays_hidden_after_its_first_line_leaves_the_history() {
+    let mut lost = false;
+    for scrollback in [0, 4] {
+        let (mut vt, patterns, mut screen) = key_screen(scrollback);
+        vt.scroll(aster_vt::Scroll::Top);
+        screen.refresh(&mut vt, &patterns);
+        lost |= !masked_cells(&screen, &vt)[0].starts_with("####");
+    }
+    assert!(!lost);
+}
+
+fn key_line(index: usize, width: usize) -> String {
+    format!("{index:03}MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKjMzEfYyjiWA4R4ybRR7K0").chars().take(width).collect()
+}
+
+fn hidden_rows(cols: usize, rows: usize, scrollback: usize, output: &str) -> Vec<(String, bool)> {
+    let mut vt = Terminal::new(Size::new(cols, rows), Options { scrollback, ..Options::default() }, Arc::new(|_| {}));
+    let patterns = Patterns::compile(&[]).0;
+    vt.feed(output.as_bytes());
+    vt.scroll(aster_vt::Scroll::Top);
+    let mut screen = Screen::default();
+    screen.refresh(&mut vt, &patterns);
+    assert!(!screen.pending);
+    vt.screen_text().lines().zip(masked_cells(&screen, &vt)).filter(|(text, _)| !text.trim().is_empty()).map(|(text, cells)| (text.trim_end().to_owned(), cells.contains('#'))).collect()
+}
+
+#[test]
+fn a_key_without_its_first_line_is_hidden_up_to_the_first_other_line() {
+    for (cols, width) in [(80, 64), (40, 64), (80, 70), (30, 70)] {
+        let body: String = (0..20).map(|i| key_line(i, width) + "\r\n").collect();
+        for (lead, tail) in [("", ""), ("", "Kc8=\r\n-----END PRIVATE KEY-----\r\n"), ("Proc-Type: 4,ENCRYPTED\r\nDEK-Info: AES-128-CBC,00\r\n\r\n", ""), ("KEY-----\r\n", "")] {
+            let shown = hidden_rows(cols, 100, 0, &format!("{lead}{body}{tail}$ ls\r\nREADME\r\nsrc\r\n"));
+            let prompt = shown.iter().position(|(text, _)| text == "$ ls").unwrap();
+            let first = shown.iter().position(|(text, _)| text.starts_with("000MII")).unwrap();
+            assert!(shown[first..prompt].iter().all(|(_, hidden)| *hidden), "{shown:#?}");
+            assert!(shown[..first].iter().chain(&shown[prompt..]).all(|(_, hidden)| !hidden), "{shown:#?}");
+        }
+    }
+    let short = hidden_rows(80, 8, 0, "YWJjZA==\r\nYWJj\r\n-----END PRIVATE KEY-----\r\nREADME\r\n");
+    assert_eq!(short.iter().map(|(_, hidden)| *hidden).collect::<Vec<_>>(), [true, true, true, false]);
+}
+
+#[test]
+fn output_whose_first_lines_left_the_history_stays_readable() {
+    let dump = |width: usize| (0..700).map(|i| key_line(i, width) + "\r\n").collect::<String>();
+    let hashes: String = (0..700).map(|i| format!("{i:03}9f86d081884c7d659a2feaa0c55ad015a3bf4\r\n")).collect();
+    let words: String = (0..700).map(|i| format!("{}{i}\r\n", ["README", "src", "Module", "Components/Button"][i % 4])).collect();
+    let prose = "one ordinary line\r\nREADME\r\n".repeat(350);
+    for output in [dump(76), dump(64), hashes, words, prose] {
+        for scrollback in [300, 400] {
+            assert!(hidden_rows(80, 24, scrollback, &output).iter().all(|(_, hidden)| !hidden), "{:?}", &output[..80]);
+        }
+    }
+}
+
+#[test]
+fn copies_and_tails_hide_a_key_without_its_first_line() {
+    let (mut vt, patterns, _) = key_screen(4);
+    assert_eq!(patterns.fragment(&vt, 0, 0, "MIIEvQ"), "[redacted]");
+    vt.select_all();
+    assert!(!patterns.selection(&vt).text(&vt).unwrap().contains("MIIEvQ"));
+    let terminal = Arc::new(aster_vt::FairMutex::new(vt));
+    for count in [2, usize::MAX] { assert!(!patterns.terminal_tail(&terminal, count).contains("MIIEvQ")); }
+}
