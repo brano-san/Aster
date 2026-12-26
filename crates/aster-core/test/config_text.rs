@@ -141,3 +141,14 @@ copy = ['F5']
     let hotkeys = edited(&|c| { c.hotkeys.remove("copy"); });
     assert!(hotkeys.ends_with("hide-while-typing = false\n# last = 3\n"), "{hotkeys}");
 }
+
+#[test]
+fn a_comment_apart_stays_when_a_dotted_key_or_a_table_with_parts_elsewhere_is_removed() {
+    let kept = |source: &str, target: &str| keep_comments(source, target).unwrap().trim_start().to_owned();
+    let dotted = kept("[mouse]\nwheel-lines = 7\n# spare = 2\n\n# own\na.b = 1\na.c.d = 2\n\n[hotkeys]\ncopy = ['F5']\n", "[mouse]\nwheel-lines = 7\n[hotkeys]\ncopy = ['F5']\n");
+    assert_eq!(dotted, "[mouse]\nwheel-lines = 7\n# spare = 2\n\n[hotkeys]\ncopy = ['F5']\n");
+    let source = "[terminal]\nfont-size = 14\n\n[mouse]\nwheel-lines = 7\n# spare = 2\n\n# own\n[terminal.inner]\nx = 1\n\n[hotkeys]\ncopy = ['F5']\n";
+    assert_eq!(kept(source, "[mouse]\nwheel-lines = 7\n[hotkeys]\ncopy = ['F5']\n"), "[mouse]\nwheel-lines = 7\n# spare = 2\n\n[hotkeys]\ncopy = ['F5']\n");
+    let entries = "[[profiles]]\nid = 'a'\n# spare = 2\n\n[profiles.env]\nX = '1'\n\n[hotkeys]\ncopy = ['F5']\n";
+    assert_eq!(kept(entries, "[hotkeys]\ncopy = ['F5']\n"), "# spare = 2\n\n[hotkeys]\ncopy = ['F5']\n");
+}

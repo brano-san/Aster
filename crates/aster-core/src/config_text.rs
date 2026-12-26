@@ -32,7 +32,6 @@ impl Detached {
 
     fn headers(&mut self, item: &Item, position: isize) {
         match item {
-            Item::Table(table) if table.is_implicit() || table.is_dotted() => table.iter().for_each(|(_, item)| self.headers(item, position)),
             Item::Table(table) => self.header(table, position),
             Item::ArrayOfTables(tables) => tables.iter().for_each(|table| self.header(table, position)),
             _ => {}
@@ -40,7 +39,12 @@ impl Detached {
     }
 
     fn header(&mut self, table: &toml_edit::Table, position: isize) {
-        self.0.push((table.position().unwrap_or(position), apart(table.decor())));
+        let position = table.position().unwrap_or(position);
+        if !table.is_implicit() && !table.is_dotted() { self.0.push((position, apart(table.decor()))); }
+        for (key, item) in table.iter() {
+            if item.is_value() && table.is_dotted() { self.0.extend(table.key(key).map(|key| (position, apart(key.leaf_decor())))); }
+            self.headers(item, position);
+        }
     }
 
     fn attach(mut self, document: &mut DocumentMut) {
