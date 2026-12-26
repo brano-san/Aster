@@ -5,7 +5,7 @@ use crate::session::{PaneState, SessionState};
 fn deep_split_session_round_trips() {
     let pane = NodeState::Pane(Box::new(PaneState {
         profile: crate::profile::Profile::new("local:a", "A", "a", &[]), lookup: None,
-        cwd: None, name: None, host_id: Some(5), buffer: vec!["a".into()],
+        cwd: None, name: None, host_id: Some(5), elevated: false, buffer: vec!["a".into()],
     }));
     let leaf = serde_json::to_string(&pane).unwrap();
     let mut root = leaf.clone();
@@ -32,7 +32,7 @@ fn deep_split_session_round_trips() {
 fn deep(depth: usize) -> SessionState {
     let leaf = |i: usize| NodeState::Pane(Box::new(PaneState {
         profile: crate::profile::Profile::new("local:a", "A", "a", &[]), lookup: None,
-        cwd: None, name: Some(i.to_string()), host_id: None, buffer: Vec::new(),
+        cwd: None, name: Some(i.to_string()), host_id: None, elevated: false, buffer: Vec::new(),
     }));
     let mut root = leaf(depth);
     for i in (0..depth).rev() {

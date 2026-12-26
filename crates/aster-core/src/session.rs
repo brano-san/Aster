@@ -130,7 +130,7 @@ impl ProfileLayout {
                     source.cwd.clone_from(cwd);
                 }
                 if options.color.is_some() { source.color.clone_from(&options.color); }
-                NodeState::Pane(Box::new(PaneState { lookup: None, profile: source, cwd: cwd.clone(), buffer: Vec::new(), name: options.title.clone(), host_id: None }))
+                NodeState::Pane(Box::new(PaneState { lookup: None, profile: source, cwd: cwd.clone(), buffer: Vec::new(), name: options.title.clone(), host_id: None, elevated: false }))
             }
             Self::Split { vertical, ratio, expanded, a, b, .. } => NodeState::Split { expanded: *expanded,
                 vertical: *vertical, ratio: if ratio.is_finite() { *ratio } else { 0.5 },
@@ -153,6 +153,8 @@ pub struct PaneState {
     pub buffer: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub elevated: bool,
 }
 
 impl NodeState {
@@ -349,7 +351,8 @@ impl App {
                     (cwd, buffer)
                 };
                 let lookup = if checkpoint { None } else { self.folder_lookup(*id) };
-                NodeState::Pane(Box::new(PaneState { lookup, profile: pane.source_profile.clone(), name: pane.name.clone(), cwd, buffer, host_id: pane.host_id }))
+                let elevated = pane.source_profile.elevated || pane.lost_elevation && !crate::profile::effective(&pane.source_profile, &self.config).elevated;
+                NodeState::Pane(Box::new(PaneState { lookup, profile: pane.source_profile.clone(), name: pane.name.clone(), cwd, buffer, host_id: pane.host_id, elevated }))
             }
             Node::Split { axis, ratio, expanded, a, b } => match (self.node_state(a, checkpoint), self.node_state(b, checkpoint)) {
                 (Some(a), Some(b)) => NodeState::Split {
@@ -432,7 +435,8 @@ impl App {
                 if let Some(pane) = self.panes.get_mut(&id) {
                     pane.folder.inherited.clone_from(&p.lookup);
                     pane.host_id = p.host_id.filter(|_| matches!(mode, RestoreMode::Startup { hosted: true }) && pane.profile.is_local());
-                    if matches!(mode, RestoreMode::Startup { .. }) { pane.lost_elevation = pane.drop_elevation(); }
+                    let dropped = matches!(mode, RestoreMode::Startup { .. }) && pane.drop_elevation();
+                    pane.lost_elevation = dropped || p.elevated && !pane.profile.elevated;
                     pane.name = p.name.clone().filter(|name| !name.trim().is_empty());
                     if !p.buffer.is_empty() {
                         pane.restore_buffer = Some(p.buffer.clone().into());

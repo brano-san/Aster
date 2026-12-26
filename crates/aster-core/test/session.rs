@@ -822,6 +822,37 @@ fn reopening_a_closed_administrator_tab_keeps_its_rights() {
 }
 
 #[test]
+fn a_restored_administrator_tab_says_that_it_lost_its_rights() {
+    use crate::keymap::Action;
+    const NOTICE: &str = "[Restored without administrator rights]";
+    for action in [Action::NewAdminTab, Action::DuplicateAsAdmin] {
+        let (mut a, mut gfx) = app();
+        a.set_can_elevate(true);
+        a.open_default_tab();
+        a.run(action);
+        assert!(a.panes[&a.focused_pane().unwrap()].profile.elevated);
+        let saved = SessionState { windows: vec![a.snapshot()], ..Default::default() }.to_text();
+        let first = SessionState::parse(&saved).unwrap().windows.remove(0);
+        let (mut hidden, _) = app();
+        assert!(hidden.restore(&first));
+        for state in [first, hidden.snapshot()] {
+            let (mut b, _) = app();
+            assert!(b.restore(&state));
+            b.frame(&mut gfx, false);
+            let pane = b.focused_pane().unwrap();
+            assert!(!b.panes[&pane].profile.elevated);
+            assert_eq!(b.terminal(pane).unwrap().lock().screen_text(), NOTICE);
+            assert!(!SessionState { windows: vec![b.snapshot()], ..Default::default() }.to_text().contains("\"elevated\""));
+        }
+        let tab = a.snapshot().tabs.remove(1);
+        let pane = a.build(&tab.root).panes()[0];
+        assert!(!a.panes[&pane].profile.elevated);
+        a.panes.get_mut(&pane).unwrap().restore_history();
+        assert_eq!(a.terminal(pane).unwrap().lock().screen_text(), NOTICE);
+    }
+}
+
+#[test]
 fn saved_layouts_keep_pane_names_and_the_focused_pane() {
     use crate::keymap::Action;
     let (mut a, _) = app();
