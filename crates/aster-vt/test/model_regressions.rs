@@ -244,7 +244,7 @@ fn the_row_of_the_cursor_returns_from_the_history_when_rows_below_are_empty() {
         t.feed(format!("\x1b]133;A\x07{text}{rows}\x1b[1;6H").as_bytes());
         t.resize(Size::new(to, 24));
         assert_eq!(t.history() as i32, -line, "{to} {below}");
-        command_marks::tests::consistent(&mut t);
+        command_marks::tests::consistent(&t);
         let whole: String = t.buffer_text().lines().next().unwrap().into();
         assert_eq!(whole.trim_end(), text, "{to} {below}");
         if line == 0 {

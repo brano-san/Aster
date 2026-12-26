@@ -378,7 +378,7 @@ fn switching_the_mask_keeps_the_state_of_a_key_in_a_subscription() {
         for (masked, text) in steps {
             if last.replace(*masked).is_some_and(|last| last != *masked) { stream.privacy_changed(); }
             raw.append(text.as_bytes());
-            stream.poll(&sources, Some(&patterns).filter(|_| *masked), Instant::now(), |_, text, _| { seen.push_str(text); true });
+            stream.poll(&sources, masked.then_some(&patterns), Instant::now(), |_, text, _| { seen.push_str(text); true });
         }
         seen
     };
