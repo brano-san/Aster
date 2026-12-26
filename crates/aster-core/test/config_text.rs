@@ -90,3 +90,54 @@ fn a_source_that_cannot_be_followed_is_left_to_the_plain_writer() {
     let kept = keep_comments(inline, &config.to_text()).unwrap();
     assert!(kept.contains("# mine") && kept.contains("terminal = { font-size = 13.0 }"), "{kept}");
 }
+
+#[test]
+fn a_comment_apart_from_the_removed_entry_stays() {
+    let source = "# head
+
+[[profiles]]
+id = 'a'
+name = 'A'
+
+[terminal]
+font-size = 14 # points
+# commented-out = 1
+
+# work
+[[profiles]]
+id = 'b'
+name = 'B'
+
+[mouse]
+# spare = 2
+
+# speed
+wheel-lines = 7
+hide-while-typing = false
+# last = 3
+
+# keys
+[hotkeys]
+copy = ['F5']
+";
+    let edited = |change: &dyn Fn(&mut Config)| {
+        let mut config = Config::parse(source).unwrap();
+        change(&mut config);
+        keep_comments(source, &config.to_text()).unwrap()
+    };
+    let comments = |text: &str| text.lines().filter(|line| line.starts_with('#')).map(str::to_owned).collect::<Vec<_>>();
+    let first = edited(&|c| { c.profiles.remove(0); });
+    assert_eq!(comments(&first), comments(source));
+    assert!(first.contains("# head\n\n[terminal]"), "{first}");
+    let second = edited(&|c| { c.profiles.remove(1); });
+    assert!(second.contains("# points\n# commented-out = 1\n\n[mouse]") && !second.contains("# work"), "{second}");
+    let none = edited(&|c| c.profiles.clear());
+    assert_eq!(comments(&none), ["# head", "# commented-out = 1", "# spare = 2", "# speed", "# last = 3", "# keys"]);
+    let default = Config::default().mouse;
+    let speed = edited(&|c| c.mouse.wheel_lines = default.wheel_lines);
+    assert!(speed.contains("[mouse]\n# spare = 2\n\nhide-while-typing = false\n"), "{speed}");
+    let mouse = edited(&|c| c.mouse = default);
+    assert!(mouse.contains("# last = 3\n\n# keys\n[hotkeys]") && !mouse.contains("# speed"), "{mouse}");
+    let hotkeys = edited(&|c| { c.hotkeys.remove("copy"); });
+    assert!(hotkeys.ends_with("hide-while-typing = false\n# last = 3\n"), "{hotkeys}");
+}
