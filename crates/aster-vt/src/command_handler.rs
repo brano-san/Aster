@@ -467,7 +467,7 @@ impl Handler for HandlerWithMarks<'_> {
 
     fn reset_state(&mut self) {
         self.clusters.set(false);
-        *self.progress = Default::default();
+        self.progress.full_reset();
         self.history_coordinates.0 = self.history_coordinates.0.wrapping_add(1);
         self.listener.colors.write().unwrap().subscribed = false;
         self.observe_line(true);
@@ -532,6 +532,7 @@ impl Handler for HandlerWithMarks<'_> {
 
     fn unset_private_mode(&mut self, mode: PrivateMode) {
         self.before_overwrite();
+        if mode == PrivateMode::Named(NamedPrivateMode::SyncUpdate) { self.progress.held_text_ended(); }
         if mode == PrivateMode::Unknown(2027) { self.clusters.set(false); return; }
         if mode == PrivateMode::Unknown(2031) { self.listener.colors.write().unwrap().subscribed = false; return; }
         let old_alt = self.term.mode().contains(TermMode::ALT_SCREEN);

@@ -789,7 +789,7 @@ impl Terminal {
             if let Some(state) = osc::progress(payload) {
                 advance(parser, &mut handler, &bytes[consumed..end], 0);
                 consumed = end;
-                handler.progress.explicit(state, std::time::Instant::now());
+                handler.progress.explicit(state, std::time::Instant::now(), parser.sync_timeout().sync_timeout().is_some());
                 self.progress_working = state.is_some_and(|p| p.state == ProgressState::Indeterminate);
             }
             if !private {
