@@ -52,6 +52,33 @@ fn reading_a_repository_does_not_run_the_monitor_it_names() {
 }
 
 #[test]
+fn reading_changes_leaves_configured_filters_inactive() {
+    let Some((base, repo, hook)) = repository("git-filter") else { return };
+    std::fs::write(repo.join(".git/info/attributes"), "*.txt filter=Local.Test\n").unwrap();
+    run(&repo, &["config", "filter.Local.Test.clean", &hook]);
+    let marker = base.join("ran");
+    run(&repo, &["status", "--porcelain"]);
+    assert!(marker.exists());
+    std::fs::remove_file(&marker).unwrap();
+    let repo = Path::new(plain(&repo));
+    for driver in ["clean", "process"] {
+        run(repo, &["config", &format!("filter.Local.Test.{driver}"), &hook]);
+        let info = crate::git_info::read::<Native>(plain(repo), Default::default());
+        assert!(!marker.exists(), "{driver} during branch status");
+        assert!(info.unwrap().dirty);
+        let target = Target { cwd: Some(repo.to_owned()), pid: None, fallback: None };
+        let result = crate::git_diff::run::<Native>(Job::List(target), || false);
+        assert!(!marker.exists(), "{driver} during the file list");
+        let ResultData::Files(root, changes) = result.unwrap() else { panic!() };
+        let change = changes.into_iter().find(|change| change.path == Path::new("file.txt")).unwrap();
+        let result = crate::git_diff::run::<Native>(Job::Patch(root, change), || false);
+        assert!(!marker.exists(), "{driver} during the patch");
+        let ResultData::Patch(lines) = result.unwrap() else { panic!() };
+        assert!(lines.iter().any(|line| line == "+two"));
+    }
+}
+
+#[test]
 fn a_repository_stored_as_plain_files_is_not_entered() {
     let Some((_base, repo, hook)) = repository("git-bare") else { return };
     let inner = repo.join("inner");

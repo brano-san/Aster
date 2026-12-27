@@ -22,7 +22,7 @@ impl Views {
 }
 
 fn git<P: Platform>(cwd: &Path, args: &[&str], paths: &[&Path], diff_exit: bool) -> Result<Vec<u8>, DiffError> {
-    let mut cmd = crate::git_command::reading::<P>(cwd);
+    let mut cmd = if args.first() == Some(&"rev-parse") { crate::git_command::reading::<P>(cwd) } else { crate::git_command::changes::<P>(cwd)? };
     cmd.args(["--literal-pathspecs", "--no-pager"]).args(args).args(paths).env("LC_ALL", "C");
     let output = crate::command_output::run::<P>(cmd).map_err(|error| {
         if error.kind() == io::ErrorKind::FileTooLarge { DiffError::Limit } else { error.into() }
@@ -73,7 +73,7 @@ fn read<P: Platform>(job: Job) -> Result<ResultData, DiffError> {
                 path => path?,
             };
             let root = PathBuf::from(std::str::from_utf8(&path).map_err(|_| DiffError::Path)?.trim_end_matches(['\r', '\n']));
-            let bytes = git::<P>(&root, &["status", "--porcelain=v1", "-z", "--untracked-files=all"], &[], false)?;
+            let bytes = git::<P>(&root, &["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=dirty"], &[], false)?;
             Ok(ResultData::Files(root, parse(&bytes)?))
         }
         Job::Patch(root, entry) => {
@@ -87,7 +87,7 @@ fn read<P: Platform>(job: Job) -> Result<ResultData, DiffError> {
                     output = git::<P>(&root, &["diff", "--cached", "--no-color", "--no-ext-diff", "--no-textconv", "--"], &paths, false)?;
                 }
                 if entry.status[1] != b' ' {
-                    output.extend(git::<P>(&root, &["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--"], &paths, false)?);
+                    output.extend(git::<P>(&root, &["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty", "--"], &paths, false)?);
                 }
             }
             Ok(ResultData::Patch(String::from_utf8_lossy(&output).lines().map(str::to_owned).collect()))

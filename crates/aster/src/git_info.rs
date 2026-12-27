@@ -104,7 +104,9 @@ fn status<P: Platform>(dir: &str) -> Option<GitInfo> {
     let head = git::<P>(dir, &["rev-parse", "--abbrev-ref", "HEAD"])?;
     let branch = parse_branch(&head)?;
     let branch = if branch == "HEAD" { git::<P>(dir, &["rev-parse", "--short", "HEAD"]).and_then(|hash| parse_branch(&hash)).unwrap_or(branch) } else { branch };
-    let output = status_output::<P>(query::<P>(dir, &["status", "--porcelain", "--untracked-files=no"])).ok()?;
+    let mut changes = crate::git_command::changes::<P>(dir).ok()?;
+    changes.args(["status", "--porcelain", "--untracked-files=no", "--ignore-submodules=dirty"]);
+    let output = status_output::<P>(changes).ok()?;
     output.status.success().then_some(GitInfo { branch, dirty: !output.stdout.is_empty() })
 }
 
