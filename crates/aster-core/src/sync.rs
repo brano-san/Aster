@@ -593,9 +593,9 @@ impl Plan {
                 plan.theirs |= digest(other) != *agreed;
             } else if continued && !(vague && own.is_some()) {
                 plan.differs = true;
-            } else if own.is_some() {
+            } else if own.is_some() || edited {
                 plan.clash = true;
-                if edited || other.is_none() || base.is_none_or(|base| !base.covers(key)) { disputed.push(key); }
+                if edited || entry.is_none() || other.is_none() || base.is_none_or(|base| !base.covers(key)) { disputed.push(key); }
             } else {
                 plan.adopted.push(key);
                 foreign = true;

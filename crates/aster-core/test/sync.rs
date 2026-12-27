@@ -331,6 +331,32 @@ fn a_section_sent_anew_by_another_machine_is_met_for_the_first_time() {
 }
 
 #[test]
+fn resetting_a_known_section_conflicts_with_a_recreated_snapshot() {
+    let parts = &[Part::Appearance];
+    let local = "[appearance]\nopacity = 0.6\n";
+    let sections = Sections::from([("appearance".into(), "first".into())]);
+    let known = remember(local, parts, &sections, None, true).unwrap();
+    let remote = full_snapshot(local, None, parts, "second", "Laptop", 3).unwrap();
+    let base = Base { sections: Some(&sections), snapshot: "before" };
+    let plan = Plan::new("", Some(Snapshot { text: &remote, id: "after" }), parts, Some(base), Some(&known), "here").unwrap();
+    assert_eq!(plan.direction(true, true), Direction::Conflict);
+    assert!(plan.edited(true));
+    assert!(!plan.undisputed.1.contains_key("appearance"));
+}
+
+#[test]
+fn an_unrecorded_legacy_section_waits_when_a_conflict_copy_is_refused() {
+    let parts = &[Part::Appearance];
+    let local = "[appearance]\nopacity = 0.6\n";
+    let remote = full_snapshot("[appearance]\nopacity = 0.9\n", None, parts, "second", "Laptop", 3).unwrap();
+    let base = Base { sections: None, snapshot: "before" };
+    let plan = Plan::new(local, Some(Snapshot { text: &remote, id: "after" }), parts, Some(base), None, "here").unwrap();
+    assert_eq!(plan.direction(false, true), Direction::Conflict);
+    assert_eq!(read_local(&plan.undisputed.0).unwrap(), read_local(local).unwrap());
+    assert!(!plan.undisputed.1.contains_key("appearance"));
+}
+
+#[test]
 fn every_config_section_is_synced_or_known_to_stay_on_the_machine() {
     const LOCAL_SECTIONS: [&str; 7] = ["version", "include", "system", "updates", "sync", "snapshots", "env-sets"];
     let shape = format!("{:#?}", crate::config::Config::default());
@@ -374,8 +400,9 @@ fn a_part_selected_again_is_compared_with_the_values_it_was_left_with() {
     assert_eq!([recalled("B", "C"), recalled("", "C"), recalled("B", ""), recalled("B", "B")], [Direction::Conflict, Direction::Conflict, Direction::Conflict, Direction::Nothing]);
     for (known, origin) in [(Some(&known), "another"), (None, "label")] {
         assert_eq!(direction(known, "B", origin, "A"), (Direction::Conflict, true));
-        assert_eq!(direction(known, "", origin, "A"), (Direction::Nothing, true));
     }
+    assert_eq!(direction(Some(&known), "", "another", "A"), (Direction::Conflict, true));
+    assert_eq!(direction(None, "", "label", "A"), (Direction::Nothing, true));
     let plan = Plan::new(&vault("B"), Some(Snapshot { text: &snapshot, id: "now" }), &[Part::Vault], None, Some(&known), "new").unwrap();
     assert!(plan.snapshot("desk", 6).unwrap().contains(&sealed("B")) && plan.taken.contains(&sealed("A")) && plan.kept.contains(&sealed("B")));
 }

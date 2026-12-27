@@ -1013,6 +1013,32 @@ fn profiles_the_previous_version_never_agreed_on_are_not_replaced_silently() {
 }
 
 #[test]
+fn a_legacy_download_does_not_authorize_replacing_a_section_while_writes_are_refused() {
+    for backend in [Backend::Folder, Backend::Https] {
+        let mut world = upgraded(backend, 2);
+        world.put(NAME, old_snapshot("", &[Part::Profiles], "machine-9", 1));
+        world.edit(0, "terminal", true);
+        world.run_old(0, Some(Choice::Download)).unwrap();
+        world.edit(1, "terminal", true);
+        world.save_as(1, NAME);
+        world.close(true);
+        for _ in 0..3 {
+            world.run(0, Operation::Automatic, Break::None).unwrap();
+            assert_eq!(world.section(0, "terminal").as_deref(), Some("value-1-"), "{backend:?}");
+            assert!(world.stored(0).unwrap().contains("value-2-"));
+        }
+        world.reopen();
+        let result = world.run(0, Operation::Automatic, Break::None);
+        if backend == Backend::Https {
+            assert_eq!(result.err(), Some(Issue::HttpConflict(world.tag())));
+        } else {
+            let copy = result.unwrap().conflict.unwrap();
+            assert!(world.snapshots()[&copy].contains("value-1-"));
+        }
+    }
+}
+
+#[test]
 fn a_section_missing_from_a_snapshot_the_previous_version_created_anew_is_not_deleted_silently() {
     for backend in [Backend::Folder, Backend::Https] {
         let mut world = World::new(backend, 2);
