@@ -90,6 +90,45 @@ fn config_sync_shows_the_active_backend_and_persists_parts_as_an_array() {
 }
 
 #[test]
+fn disabling_a_sync_part_warns_that_the_snapshot_keeps_its_data() {
+    let mut a = app();
+    a.config.sync.backend = crate::sync::Backend::Git;
+    a.open_settings();
+    a.show_settings_page(PAGES.iter().position(|name| *name == SYNC).unwrap());
+    for key in ["sync.parts.vault", "sync.parts.terminal"] {
+        a.apply_setting(key, Value::Boolean(true));
+        a.apply_setting(key, Value::Boolean(false));
+        let notice = a.settings.as_ref().unwrap().notice.as_deref().unwrap();
+        assert!(notice.contains("snapshot"));
+        assert_eq!(notice.contains("vault"), key == "sync.parts.vault");
+        a.apply_setting(key, Value::Boolean(true));
+        assert!(a.settings.as_ref().unwrap().notice.is_none());
+    }
+}
+
+#[test]
+fn the_snapshot_warning_stays_in_view_after_wrapping() {
+    let mut config = Config::default();
+    config.sync.backend = crate::sync::Backend::Folder;
+    config.sync.parts.push(crate::sync::Part::Vault);
+    config.appearance.animations = crate::config::Animations::Off;
+    let mut a = crate::support::ready(config);
+    a.on_event(Event::Resized { width: 500, height: 520 });
+    a.open_settings();
+    a.show_settings_page(PAGES.iter().position(|name| *name == SYNC).unwrap());
+    key(&mut a, Key::End);
+    key(&mut a, Key::Enter);
+    let mut g = aster_gfx::text::Gfx::new(crate::support::Mono, 512);
+    a.frame(&mut g, false);
+    let page = a.settings.as_ref().unwrap();
+    assert_eq!(page.current().unwrap().key, "sync.parts.vault");
+    let geo = a.settings_geometry().unwrap();
+    let row = geo.rows.iter().find(|row| matches!(row.kind, RowKind::Item(n) if n == page.selected)).unwrap();
+    assert!(row.rect.bottom() <= geo.list.bottom() + 1.0);
+    assert_eq!(page.hint_rows[&page.current_item().unwrap()].concat(), page.notice.as_deref().unwrap());
+}
+
+#[test]
 fn deleting_a_synced_config_requires_a_second_action() {
     use crate::sync::{Backend, Entry, Operation, View};
     use crate::sync_settings::Row as SyncRow;

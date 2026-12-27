@@ -1154,6 +1154,18 @@ impl App {
                 self.set_config(config);
                 self.push_save_config();
                 if store_changed { self.refresh_sync_page(); }
+                if let Some(part) = crate::sync_settings::part(key) {
+                    if self.config.sync.parts.contains(&part) {
+                        if let Some(page) = &mut self.settings { page.notice = None; }
+                    } else {
+                        let message = if part == crate::sync::Part::Vault {
+                            t("The encrypted vault stays in existing snapshots.")
+                        } else {
+                            t("This section stays in existing snapshots.")
+                        };
+                        self.settings_notice(message.into());
+                    }
+                }
             }
         }
         self.dirty = true;

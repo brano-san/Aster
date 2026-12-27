@@ -519,7 +519,9 @@ impl App {
             capture: page.capture.clone(), background_failed: self.background.failed, info,
         };
         if page.measured.as_ref() != Some(&measured) {
+            let reveal = page.notice.is_some() && page.current().is_some_and(|s| crate::sync_settings::part(s.key).is_some());
             self.measure_settings(g, small, measured);
+            if reveal { self.reveal_selected(); }
         }
         let Some(mut geo) = self.settings_viewport(now) else { return };
         let animate = self.animations();

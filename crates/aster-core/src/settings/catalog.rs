@@ -408,7 +408,7 @@ pub const SETTINGS: &[Setting] = &[
     item(SYNC, "sync.parts.appearance", "Appearance", "Include colors, fonts and window preferences", Control::Toggle),
     item(SYNC, "sync.parts.profiles", "Profiles", "Include profiles, groups, profile defaults and tab rules", Control::Toggle),
     item(SYNC, "sync.parts.terminal", "Terminal", "Include terminal, input, SSH, search, snippet, notification and log settings", Control::Toggle),
-    item(SYNC, "sync.parts.vault", "Vault", "Include only the encrypted vault data", Control::Toggle),
+    item(SYNC, "sync.parts.vault", "Vault", "Include only the encrypted vault data", Control::Toggle).details("Turning off a section stops future updates. To remove its data, delete the snapshot and create a new one without that section."),
     item(SSH, "ssh.client", "SSH client", "Built-in client, or the ssh program installed in the system", Control::Choice(SSH_CLIENTS)),
     item(SSH, "ssh.remember-passwords", "Offer to save passwords", "After a typed password or key passphrase works, offer to save it", Control::Toggle).details("After a successful login, Aster can offer to save the password or key passphrase. Disable this on a shared account."),
     item(SSH, "ssh.forward-agent", "Forward the SSH agent", "Let servers use your local SSH agent; ForwardAgent in ~/.ssh/config decides per host", Control::Toggle).details("Let a remote host request signatures from your local agent. Enable only for trusted hosts and check the per-host forwarding rules."),
