@@ -193,10 +193,18 @@ fn pass(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machine: 
     let stored = store.read(primary)?;
     let place = Some(baseline_target(&Preferences { parts: Vec::new(), ..preferences.clone() }, primary));
     let (state_text, sent_text) = (read(&state_path)?, read(&sent_path)?);
-    let delivered = |sent: &Baseline| sent.remote.is_some() && sent.remote == stored.as_deref().map(fingerprint);
+    let checkout = stored.as_deref().map(fingerprint);
+    let mut current_remote = match stored.as_deref() {
+        Some(text) if store.git && text.contains("\r\n") => Some(fingerprint(text.replace("\r\n", "\n"))),
+        _ => checkout,
+    };
     let recorded = |text: Option<String>| text.and_then(|text| matching_baseline(&text, preferences, primary, target).map(|base| Baseline { target, ..base })
-        .or_else(|| serde_json::from_str::<Baseline>(&text).ok().filter(|base| base.place == place)));
-    let sent = recorded(sent_text).filter(delivered);
+        .or_else(|| serde_json::from_str::<Baseline>(&text).ok().filter(|base| base.place == place)))
+        .map(|mut base| {
+            if base.remote == checkout { base.remote = current_remote; }
+            base
+        });
+    let sent = recorded(sent_text).filter(|sent| sent.remote.is_some() && sent.remote == current_remote);
     let received = sent.is_some();
     let record = sent.or_else(|| recorded(state_text));
     let base = record.as_ref().filter(|base| base.target == target);
@@ -204,7 +212,7 @@ fn pass(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machine: 
     let accepted = matches!(operation, Operation::Download(_));
     let origin = new_origin();
     let mark = |text: &str, sections: Option<&sync::Sections>| sync::extract_agreed(text, parts, sections).map(fingerprint).map_err(Issue::Snapshot);
-    let ids = [stored.as_deref().map(fingerprint), base.and_then(|base| base.remote)].map(|id| id.map(|id| id.to_string()).unwrap_or_default());
+    let ids = [current_remote, base.and_then(|base| base.remote)].map(|id| id.map(|id| id.to_string()).unwrap_or_default());
     let remember = |text: &str, sections: &sync::Sections| sync::remember(text, parts, sections, known, accepted).map_err(Issue::Snapshot);
     let agreed = base.map(|base| sync::Base { sections: base.sections.as_ref(), snapshot: &ids[1] });
     let plan = |remote: Option<&str>| sync::Plan::new(&local, remote.map(|text| sync::Snapshot { text, id: &ids[0] }), parts, agreed, known, &origin).map_err(Issue::Snapshot);
@@ -217,7 +225,6 @@ fn pass(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machine: 
         write_baseline(&sent_path, &Baseline { target, local: mark(&local, Some(&sections))?, remote: Some(fingerprint(&snapshot)), saved: Some(now), sections: Some(sections), place, known, refused: false })?;
         Ok::<_, Issue>(snapshot)
     };
-    let mut current_remote = stored.as_deref().map(fingerprint);
     let (mut unpublished, mut refused, mut offered) = (false, false, false);
     let (merged, sections) = match operation {
         Operation::Automatic => {
@@ -691,9 +698,19 @@ impl Store {
         finish_changes(root)?;
         let local = git_head(root, "HEAD")?;
         let upstream = git_head(root, "@{upstream}")?;
-        if upstream.is_none() && git_ok(root, "ls-remote", ["ls-remote", "--heads", "origin"])?.stdout.is_empty() {
-            if local.is_some() { git_ok(root, "push", ["push", "--set-upstream", "origin", "HEAD"])?; }
-            return Ok(Vec::new());
+        if upstream.is_none() {
+            let heads = git_ok(root, "ls-remote", ["ls-remote", "--heads", "origin"])?;
+            if heads.stdout.is_empty() {
+                if local.is_some() { git_ok(root, "push", ["push", "--set-upstream", "origin", "HEAD"])?; }
+                return Ok(Vec::new());
+            }
+            let branch = git_ok(root, "branch", ["branch", "--show-current"])?;
+            let branch = std::str::from_utf8(&branch.stdout).map_err(|_| Issue::Git("branch"))?.trim();
+            let reference = format!("refs/heads/{branch}");
+            if String::from_utf8_lossy(&heads.stdout).lines().any(|line| line.split_once('\t').is_some_and(|(_, name)| name == reference)) {
+                git_ok(root, "config", ["config", "--local", &format!("branch.{branch}.remote"), "origin"])?;
+                git_ok(root, "config", ["config", "--local", &format!("branch.{branch}.merge"), &reference])?;
+            }
         }
         if git(root, "pull", ["pull", "--ff-only"])?.status.success() {
             let unpublished = match git_head(root, "@{upstream}")? {
@@ -720,7 +737,19 @@ impl Store {
     fn path(&self, name: &str) -> Result<PathBuf, Issue> {
         if !sync::valid_name(name) { return Err(Issue::Name); }
         ensure_dir(&self.root)?;
-        Ok(self.root.join(format!("{name}.toml")))
+        let path = self.root.join(format!("{name}.toml"));
+        if !self.git || !self.root.is_dir() { return Ok(path); }
+        let root = self.root.parent().ok_or(Issue::StorePath)?;
+        if !cfg!(windows) && !git(root, "config", ["config", "--type=bool", "--get", "core.ignorecase"])?.stdout.starts_with(b"true") {
+            return Ok(path);
+        }
+        let tracked = git_ok(root, "ls-files", ["ls-files", "-z", "--", STORE_DIR])?;
+        let files = std::str::from_utf8(&tracked.stdout).map_err(|_| Issue::Git("ls-files"))?;
+        let folded = name.to_lowercase();
+        let mut matches = files.split_terminator('\0').filter_map(snapshot_name).filter(|key| key.to_lowercase() == folded);
+        let Some(key) = matches.next() else { return Ok(path) };
+        if matches.next().is_some() { return Err(Issue::StoreChanged); }
+        Ok(self.root.join(format!("{key}.toml")))
     }
 
     fn list(&self) -> Result<Vec<Entry>, Issue> {
@@ -762,16 +791,16 @@ impl Store {
     }
 
     fn write_snapshot(&self, name: &str, text: &str, new: bool, machine: &str, expected: Option<Option<&str>>) -> Result<(), Issue> {
-        let path = self.path(name)?;
         let _lock = self.lock_mutation()?;
-        let existing = self.read(name)?;
+        let path = self.path(name)?;
+        let existing = read(&path)?;
         if expected.is_some_and(|expected| existing.as_deref() != expected) { return Err(Issue::StoreChanged); }
         if new && (existing.is_some() || self.list()?.iter().any(|entry| entry.name.eq_ignore_ascii_case(name))) {
             return Err(Issue::Exists);
         }
         crate::command_output::check().map_err(|_| Issue::Changed)?;
         if existing.as_deref() == Some(text) { return Ok(()); }
-        if self.git { return self.publish(name, Some(text), machine); }
+        if self.git { return self.publish(&path, Some(text), machine); }
         fs::create_dir_all(&self.root)?;
         atomic_write(&path, text)
     }
@@ -779,13 +808,14 @@ impl Store {
     fn delete(&self, name: &str, machine: &str) -> Result<(), Issue> {
         let _lock = self.lock_mutation()?;
         let path = self.path(name)?;
-        self.read(name)?.ok_or(Issue::Missing)?;
+        read(&path)?.ok_or(Issue::Missing)?;
         crate::command_output::check().map_err(|_| Issue::Changed)?;
-        if self.git { return self.publish(name, None, machine); }
+        if self.git { return self.publish(&path, None, machine); }
         fs::remove_file(path).map_err(Into::into)
     }
 
-    fn publish(&self, name: &str, text: Option<&str>, machine: &str) -> Result<(), Issue> {
+    fn publish(&self, path: &Path, text: Option<&str>, machine: &str) -> Result<(), Issue> {
+        let name = path.file_stem().and_then(|v| v.to_str()).ok_or(Issue::Name)?;
         let root = self.root.parent().ok_or(Issue::StorePath)?;
         let staging = root.join(".git").join("aster-offer");
         if staging.try_exists()? { fs::remove_dir_all(&staging)?; }

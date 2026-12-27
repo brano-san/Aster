@@ -510,6 +510,75 @@ fn opacity(text: &str) -> f32 {
 }
 
 #[test]
+fn git_checkout_line_endings_do_not_turn_consecutive_edits_into_conflicts() {
+    let Some((_dir, remote, home)) = git_fixture() else { return };
+    let repository = remote.to_str().unwrap();
+    let store = Store::git(&home, repository).unwrap();
+    set_identity(&store, "Desk");
+    let root = store.root.parent().unwrap();
+    fs::write(root.join(".gitattributes"), "* text eol=crlf\n").unwrap();
+    record(root, ".gitattributes", "Use CRLF in the checkout").unwrap();
+    git_ok(root, "push", ["push", "--set-upstream", "origin", "HEAD"]).unwrap();
+    for value in [0.4, 0.5, 0.6, 0.7] {
+        let config = automatic_git(&home, repository, value);
+        let result = automatic_pass(&home, &config.sync).unwrap();
+        assert_eq!(result.conflict, None, "{value}");
+        let snapshot = fs::read_to_string(store.root.join("Shared.toml")).unwrap();
+        assert!(snapshot.contains("\r\n"));
+        assert_eq!(opacity(&snapshot), value);
+        assert_eq!(store.list().unwrap().len(), 1);
+        if value == 0.5 {
+            fs::rename(home.join("sync-state.json"), home.join("sync-pending.json")).unwrap();
+        }
+    }
+    assert!(!home.join("sync-pending.json").exists());
+}
+
+#[test]
+fn git_writes_and_deletes_use_the_tracked_spelling_on_a_case_insensitive_checkout() {
+    let Some((dir, remote, home)) = git_fixture() else { return };
+    let repository = remote.to_str().unwrap();
+    let snapshot = |n| sync::extract_at("", &[], "Desk", n).unwrap();
+    other_machine(&dir, repository).write("Shared", &snapshot(0), true, "Laptop").unwrap();
+    let store = Store::git(&home, repository).unwrap();
+    set_identity(&store, "Desk");
+    let root = store.root.parent().unwrap();
+    git_ok(root, "config", ["config", "core.ignorecase", "true"]).unwrap();
+    for n in [1, 3] {
+        let local = Store::git(&home, repository).unwrap();
+        assert_eq!(local.read("shared").unwrap(), Some(snapshot(n - 1)));
+        local.write("shared", &snapshot(n), false, "Desk").unwrap();
+        assert_eq!(snapshot_files(root, "HEAD").unwrap(), BTreeSet::from(["aster-sync/Shared.toml".into()]));
+        assert!(git_ok(root, "status", ["status", "--porcelain"]).unwrap().stdout.is_empty());
+        let peer = other_machine(&dir, repository);
+        assert_eq!(peer.read("Shared").unwrap(), Some(snapshot(n)));
+        peer.write("Shared", &snapshot(n + 1), false, "Laptop").unwrap();
+    }
+    Store::git(&home, repository).unwrap().delete("shared", "Desk").unwrap();
+    assert!(snapshot_files(root, "HEAD").unwrap().is_empty());
+    assert!(other_machine(&dir, repository).read("Shared").unwrap().is_none());
+}
+
+#[test]
+fn git_recovers_the_upstream_after_an_interrupted_first_publication() {
+    let Some((dir, remote, home)) = git_fixture() else { return };
+    let repository = remote.to_str().unwrap();
+    let store = Store::git(&home, repository).unwrap();
+    set_identity(&store, "Desk");
+    let root = store.root.parent().unwrap();
+    let empty = other_machine(&dir, repository);
+    let unborn = empty.root.parent().unwrap();
+    let text = sync::extract_at("", &[], "Desk", 1).unwrap();
+    store.write("Shared", &text, true, "Desk").unwrap();
+    for checkout in [root, unborn] {
+        git_ok(checkout, "config", ["config", "--remove-section", "branch.main"]).unwrap();
+        let next = Store::git(checkout.parent().unwrap(), repository).unwrap();
+        assert_eq!(next.read("Shared").unwrap().as_deref(), Some(text.as_str()));
+        assert_eq!(git_head(checkout, "@{upstream}").unwrap(), git_head(checkout, "HEAD").unwrap());
+    }
+}
+
+#[test]
 fn failed_commit_is_not_reported_as_synced() {
     let Some((dir, remote, home)) = git_fixture() else { return };
     let repository = remote.to_str().unwrap();
