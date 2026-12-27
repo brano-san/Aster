@@ -2179,7 +2179,7 @@ impl App {
             self.blinking().then(|| self.blink.deadline()),
             self.bell.map(|(_, start)| start + BELL_FLASH),
             self.workspace_offers.front().and_then(|offer| offer.until),
-            self.pending_closes.iter().map(|pending| pending.until).min(),
+            self.pending_closes.iter().map(|pending| pending.toast_until.unwrap_or(pending.until)).min(),
             self.tab_toast.as_ref().map(|toast| toast.deadline(now, self.animations())),
             self.all_tabs().filter_map(|t| t.command_watch.deadline()).min(),
             self.output_watch_deadline(now),

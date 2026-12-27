@@ -602,8 +602,9 @@ impl App {
     }
 
     pub(super) fn on_up(&mut self, x: f32, y: f32, button: MouseButton) {
-        if button == MouseButton::Left && std::mem::take(&mut self.undo_pressed) {
+        if button == MouseButton::Left && self.undo_pressed {
             if self.undo_hit(x, y) { self.undo_close(); }
+            self.undo_pressed = false;
             self.dirty = true;
             return;
         }
