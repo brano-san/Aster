@@ -201,6 +201,8 @@ impl App {
         let failed = persistent && code == Some(255);
         if failed { p.disconnected = true; }
         match if link_lost { ExitDecision::Reconnect } else if failed || persistent && (code == Some(127) || decision == ExitDecision::Reconnect) { ExitDecision::Keep } else { decision } {
+            // The console stream has ended even when Windows supplies no exit code.
+            _ if p.delegated => self.close_delegated_console(pane),
             ExitDecision::Close => self.close_pane(pane),
             ExitDecision::Reconnect if p.retry_launch.is_some() => {
                 let cwd = p.retry_launch.as_ref().and_then(|launch| launch.cwd.clone());

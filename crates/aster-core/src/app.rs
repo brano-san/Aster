@@ -256,6 +256,7 @@ pub(crate) struct Pane {
     pub title: Option<String>,
     pub name: Option<String>,
     pub exited: Option<Option<u32>>,
+    pub(crate) delegated: bool,
     pub pending: Option<Launch>,
     pub retry_launch: Option<Box<Launch>>,
     pub task_launch: Option<Box<Launch>>,
@@ -574,6 +575,7 @@ pub struct App {
     fullscreen: bool,
     pub(crate) workspace_offers: std::collections::VecDeque<crate::workspaces::WorkspaceOffer>,
     pub(crate) pending_closes: Vec<crate::undo_close::Pending>,
+    pub(crate) delegated_window: bool,
     pub(crate) undo_pressed: bool,
     pub(crate) tab_toast: Option<crate::notices::Toast>,
     pub(crate) update_notice: Option<crate::update::UpdateNotice>,
@@ -805,6 +807,7 @@ impl App {
             workspace_offers: Default::default(),
             local_hms: |_| None,
             pending_closes: Vec::new(),
+            delegated_window: false,
             undo_pressed: false,
             tab_toast: None,
             update_notice: None,
@@ -1062,7 +1065,7 @@ impl App {
         terminal.lock().record_completed_commands(self.config.terminal.command_history && !profile.private && !profile.viewer);
         crate::highlights::watch(&terminal, &self.highlight_rules, &highlight_rules, &profile.id);
         if let Some(error) = errors.first() { self.highlight_notice(error); }
-        self.panes.insert(id, Pane { group_report: None, terminal, read_only: false, sftp_transfers: None, files_only: false, logging: false, log_override: None, log_serial: 0, on_ssh_connect: None, tab_rule: Default::default(), screen_mask: Default::default(), layout_commands: Vec::new(), layout_due: None, login: None, login_prompt: 0, correction: None, decoration_text: Default::default(), notes: Default::default(), fixed_grid: false, row_cache: Default::default(), highlight_cache: Default::default(), route, highlight_rules, source_profile, profile, title: None, name: None, exited: None, pending: Some(launch), retry_launch: None, task_launch: None, task_paused: false, folder: Default::default(), disconnected: false, waiting_for_port: false, lost_elevation: false, ssh_connecting: false, ssh_retry: Default::default(), reconnect_at: None, generation: 0, queued: Vec::new(), queued_inputs: Vec::new(), paste_progress: Default::default(), pid: None, host_id: None, restore_buffer: None, size, scroll_acc: 0.0, resize_until: None, seen: 0, activity_seq: 0, status: Default::default(), command_started: None, command_seq: 0 });
+        self.panes.insert(id, Pane { group_report: None, terminal, read_only: false, sftp_transfers: None, files_only: false, logging: false, log_override: None, log_serial: 0, on_ssh_connect: None, tab_rule: Default::default(), screen_mask: Default::default(), layout_commands: Vec::new(), layout_due: None, login: None, login_prompt: 0, correction: None, decoration_text: Default::default(), notes: Default::default(), fixed_grid: false, row_cache: Default::default(), highlight_cache: Default::default(), route, highlight_rules, source_profile, profile, title: None, name: None, exited: None, delegated: false, pending: Some(launch), retry_launch: None, task_launch: None, task_paused: false, folder: Default::default(), disconnected: false, waiting_for_port: false, lost_elevation: false, ssh_connecting: false, ssh_retry: Default::default(), reconnect_at: None, generation: 0, queued: Vec::new(), queued_inputs: Vec::new(), paste_progress: Default::default(), pid: None, host_id: None, restore_buffer: None, size, scroll_acc: 0.0, resize_until: None, seen: 0, activity_seq: 0, status: Default::default(), command_started: None, command_seq: 0 });
         self.panes[&id].terminal.lock().set_palette(self.pane_palette(id));
         self.refresh_pane_rule(id, true);
         id
@@ -2221,7 +2224,7 @@ impl App {
             self.blinking().then(|| self.blink.deadline()),
             self.bell.map(|(_, start)| start + BELL_FLASH),
             self.workspace_offers.front().and_then(|offer| offer.until),
-            self.pending_closes.iter().map(|pending| pending.until).min(),
+            self.pending_closes.iter().map(|pending| pending.toast_until.unwrap_or(pending.until)).min(),
             self.tab_toast.as_ref().map(|toast| toast.deadline(now, self.animations())),
             self.all_tabs().filter_map(|t| t.command_watch.deadline()).min(),
             self.output_watch_deadline(now),
@@ -2278,6 +2281,14 @@ impl App {
 
     pub fn take_effects(&mut self) -> Vec<Effect> {
         self.check_paste_focus();
+        // A second console can arrive in the same wake cycle as the last one's exit.
+        // Decide after queued launches have had a chance to populate the window.
+        if self.delegated_window && !self.panes.values().any(|p| p.delegated) {
+            self.delegated_window = false;
+            if self.panes.is_empty() && self.pending_closes.is_empty() && self.all_tabs().next().is_none() {
+                self.push(Effect::Close);
+            }
+        }
         if self.effects.is_empty() { return Vec::new(); }
         let mut effects = std::mem::take(&mut self.effects);
         for effect in &mut effects {

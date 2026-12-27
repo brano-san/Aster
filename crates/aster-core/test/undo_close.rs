@@ -99,6 +99,37 @@ fn restart_detaches_only_surviving_persistent_panes() {
 }
 
 #[test]
+fn undo_toast_disappears_after_two_seconds_but_the_live_session_can_still_be_restored() {
+    let mut a = app();
+    let pane = a.tabs[0].focus;
+    a.set_pane_pid(pane, 42);
+    a.close_user_tab(0);
+    let until = a.pending_closes[0].until;
+    let hide = until - Duration::from_secs(8);
+    assert!(a.undo_toast_rect(hide - Duration::from_millis(1)).is_some());
+    a.mark_drawn(hide);
+    a.on_timer();
+    assert!(a.needs_redraw());
+    assert!(a.undo_toast_rect(hide).is_none());
+    assert_eq!(a.pending_closes[0].until, until);
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Kill { .. })));
+    a.run(Action::UndoClose);
+    assert_eq!(a.focused_pane(), Some(pane));
+    assert_eq!(a.panes[&pane].pid, Some(42));
+}
+
+#[test]
+fn toast_cannot_outlive_a_short_undo_timeout() {
+    let mut a = app();
+    a.config.terminal.undo_close_seconds = 1;
+    a.set_pane_pid(a.tabs[0].focus, 42);
+    a.close_user_tab(0);
+    let due = a.pending_closes[0].until;
+    assert!(a.undo_toast_rect(due - Duration::from_millis(1)).is_some());
+    assert!(a.undo_toast_rect(due).is_none());
+}
+
+#[test]
 fn undo_button_at_the_top_activates_only_on_release_inside() {
     use crate::input::{Event, MouseButton};
     let mut a = app();
@@ -118,6 +149,10 @@ fn undo_button_at_the_top_activates_only_on_release_inside() {
     a.on_event(Event::MouseUp { x: 1.0, y, button: MouseButton::Left });
     assert!(!a.undo_pressed && a.tabs.len() == 1);
     a.on_event(down);
+    let hide = a.pending_closes[0].toast_until.unwrap();
+    a.mark_drawn(hide);
+    a.on_timer();
+    assert!(a.undo_hit(x, y), "a click in progress can finish after the toast deadline");
     a.on_event(Event::MouseUp { x, y, button: MouseButton::Left });
     assert_eq!(a.tabs.len(), 2);
 }

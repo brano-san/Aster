@@ -37,6 +37,25 @@ fn open_on_start_only_controls_the_first_window_without_a_restored_session() {
 }
 
 #[test]
+fn delegated_start_leaves_all_saved_windows_for_the_next_regular_start() {
+    let mut app = App::new(Config::default(), vec![Profile::new("local:a", "A", "shell", &[])], true, None, Arc::new(|| {}));
+    let mut pending = ["First", "Second"].map(|name| WindowState { workspace: Some(name.into()), ..Default::default() }).to_vec();
+    let request = Request { command: Command::DelegatedConsole { token: "a".repeat(32) }, cwd: None };
+    let mut queue = LaunchQueue { startup: Some(request), ..Default::default() };
+    let (saved, request) = queue.take_startup(&mut pending);
+    assert!(saved.is_none());
+    populate_window(&mut app, saved, true, request, true, QueuedLaunch::None);
+    assert_eq!(app.tab_count(), 1);
+    app.exited(app.cli_focused_id().unwrap(), None);
+    assert!(app.take_effects().iter().any(|e| matches!(e, Effect::Close)));
+    let mut next = crate::session_store::saved_windows(std::iter::once(app.session_snapshot()).chain(pending), true);
+    let (saved, _) = queue.take_startup(&mut next);
+    assert_eq!(saved.unwrap().workspace.as_deref(), Some("First"));
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].workspace.as_deref(), Some("Second"));
+}
+
+#[test]
 fn startup_paste_opens_a_tab_in_an_empty_restored_workspace() {
     let mut app = App::new(Config::default(), vec![Profile::new("local:a", "A", "shell", &[])], true, None, Arc::new(|| {}));
     let saved = WindowState { workspace: Some("Build".into()), ..WindowState::default() };

@@ -67,6 +67,10 @@ fn serve_request(app: &mut App, request: crate::cli::Request) -> bool {
 }
 
 pub(super) fn populate_window(app: &mut App, saved: Option<WindowState>, first: bool, request: Option<crate::cli::Request>, first_run: bool, queued: QueuedLaunch) {
+    if let Some(crate::cli::Request { command: crate::cli::Command::DelegatedConsole { token }, .. }) = request {
+        app.start_delegated_window(token);
+        return;
+    }
     let normal = matches!(queued, QueuedLaunch::None);
     match queued {
         QueuedLaunch::None => initialize_tabs(app, saved, first, request.as_ref().map(|r| &r.command)),
@@ -316,12 +320,6 @@ impl<P: Platform> Handler<P> {
         self.begin_closing(|_| true);
         self.phase = Phase::Uninstalling;
         self.waker.wake();
-    }
-
-    pub(super) fn take_window_startup(&mut self) -> (Option<WindowState>, Option<crate::cli::Request>) {
-        let saved = (!self.pending.is_empty()).then(|| self.pending.remove(0));
-        let request = self.launches.startup.take().filter(|r| r.command != crate::cli::Command::Window);
-        (saved, request)
     }
 
     pub(super) fn reject_open(&mut self, job: crate::window_requests::Request) {

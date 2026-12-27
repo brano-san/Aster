@@ -7,8 +7,11 @@ use crate::session::TabState;
 use aster_gfx::render::Rect;
 use std::time::{Duration, Instant};
 
+const UNDO_TOAST: Duration = Duration::from_secs(2);
+
 pub(crate) struct Pending {
     pub until: Instant,
+    pub(crate) toast_until: Option<Instant>,
     workspace: Option<String>,
     index: usize,
     place: Place,
@@ -71,7 +74,9 @@ impl App {
 
     fn keep_closed(&mut self, index: usize, place: Place) {
         self.undo_pressed = false;
-        let until = self.clock() + Duration::from_secs(u64::from(self.config.terminal.undo_close_seconds));
+        let now = self.clock();
+        let until = now + Duration::from_secs(u64::from(self.config.terminal.undo_close_seconds));
+        let toast_until = Some(until.min(now + UNDO_TOAST));
         for pane in place.panes() {
             if self.files.as_ref().is_some_and(|f| f.pane == pane) { self.close_files(); }
             if self.search.as_ref().is_some_and(|s| s.pane == pane) { self.close_search(); }
@@ -80,7 +85,7 @@ impl App {
         }
         self.drag = Drag::None;
         self.hover_link = None;
-        self.pending_closes.push(Pending { until, index, workspace: self.workspace.clone(), place });
+        self.pending_closes.push(Pending { until, toast_until, index, workspace: self.workspace.clone(), place });
         self.dirty = true;
         self.schedule_timer();
     }
@@ -162,6 +167,7 @@ impl App {
         let mut i = 0;
         let mut expired = false;
         while i < self.pending_closes.len() {
+            self.dirty |= self.pending_closes[i].toast_until.take_if(|due| *due <= now).is_some();
             if self.pending_closes[i].until > now { i += 1; continue; }
             let pending = self.pending_closes.remove(i);
             let snapshot = match &pending.place { Place::Tab(tab) => self.capture_tab(tab, false), _ => None };
@@ -238,7 +244,9 @@ impl App {
     }
 
     pub(crate) fn undo_toast_rect(&self, now: Instant) -> Option<(Rect, Rect)> {
-        if !self.pending_closes.iter().any(|p| now < p.until) || self.pointer_owner() != crate::pointer::Owner::Base { return None; }
+        let pending = self.pending_closes.last()?;
+        if now >= pending.until || self.pointer_owner() != crate::pointer::Owner::Base { return None; }
+        if !self.undo_pressed && pending.toast_until.is_none_or(|due| now >= due) { return None; }
         let r = self.chrome.content;
         let s = self.ui();
         let w = (202.0 * s).min(r.w);

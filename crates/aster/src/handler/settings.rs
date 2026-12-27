@@ -127,7 +127,8 @@ impl<P: Platform> Handler<P> {
             self.recent.clear();
             self.recent_folders.clear();
         }
-        let (saved, request) = self.take_window_startup();
+        let (saved, request) = self.launches.take_startup(&mut self.pending);
+        let restoring = saved.is_some();
         let docked = self.dock_spec().is_some();
         if let Some(state) = self.windows.get_mut(&window.id()) {
             state.app.dismiss_config_unlock();
@@ -149,7 +150,7 @@ impl<P: Platform> Handler<P> {
             }
             let dark = state.app.is_dark();
             window.set_dark(dark);
-            self.open_pending_windows(window, dark, true);
+            if restoring { self.open_pending_windows(window, dark, true); }
             self.apply_window_prefs(window);
             window.request_redraw();
         }

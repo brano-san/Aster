@@ -233,7 +233,7 @@ impl App {
     }
 
     pub(crate) fn close_window_if_no_tabs(&mut self) -> bool {
-        if self.pending_closes.is_empty() && self.config.terminal.close_window_with_last_tab && self.all_tabs().next().is_none() {
+        if !self.delegated_window && self.pending_closes.is_empty() && self.config.terminal.close_window_with_last_tab && self.all_tabs().next().is_none() {
             self.push(Effect::Close);
             true
         } else {
