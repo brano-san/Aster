@@ -69,6 +69,25 @@ fn the_defaults_pane_can_be_copied_and_does_not_accept_paste() {
 }
 
 #[test]
+fn a_failed_editor_save_keeps_the_draft_until_retry_or_explicit_reload() {
+    let mut app = open();
+    replace(&mut app, CHANGED);
+    key(&mut app, Key::Char('S'));
+    app.take_effects();
+    app.on_event(Event::CloseRequested);
+    assert!(!app.take_effects().iter().any(|e| matches!(e, Effect::Close)));
+    app.config_editor_failed("denied".into());
+    app.on_event(Event::CloseRequested);
+    assert!(!app.take_effects().iter().any(|e| matches!(e, Effect::Close)));
+    assert_eq!(app.config_editor.file.text(), CHANGED);
+    let reload = app.config_editor_layout().unwrap().reload.unwrap();
+    click(&mut app, reload);
+    assert_eq!(app.config_editor.file.text(), ORIGINAL);
+    app.on_event(Event::CloseRequested);
+    assert!(app.take_effects().iter().any(|e| matches!(e, Effect::Close)));
+}
+
+#[test]
 fn disk_conflicts_keep_the_draft_until_an_explicit_reload() {
     let mut app = open();
     replace(&mut app, CHANGED);

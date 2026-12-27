@@ -52,6 +52,7 @@ pub(crate) const LINES: usize = 4;
 pub(crate) struct Notice {
     status: ConfigStatus,
     dismissed: bool,
+    closing: bool,
     pub focus: Option<usize>,
     pub opened_at: Instant,
     pub lines: Vec<String>,
@@ -82,17 +83,47 @@ impl Notice {
     pub fn text(&self) -> String {
         if self.status == ConfigStatus::Missing { return t(MISSING).to_owned(); }
         let error = self.status.error().unwrap_or_default();
-        if matches!(self.status, ConfigStatus::Unsaved(_)) { return error.to_owned(); }
+        if matches!(self.status, ConfigStatus::Unsaved(_)) {
+            if !self.closing { return error.to_owned(); }
+            return format!("{}\n{error}", t("Retry saving or discard your changes before closing."));
+        }
         format!("{error}\n{}", t("Changes to settings are not saved until the file is fixed."))
     }
 }
 
 impl App {
+    pub(crate) fn saving_settings(&self) -> bool {
+        self.config_editor.saving() || self.config_status == ConfigStatus::Saving
+            || self.effects.iter().any(|e| matches!(e, Effect::SaveConfig(_) | Effect::SaveSchemeChange { .. } | Effect::SaveRawConfig { .. }))
+    }
+
+    pub fn settings_block_exit(&self) -> bool {
+        self.saving_settings() || self.config_editor.save_failed() || matches!(self.config_status, ConfigStatus::Unsaved(_))
+    }
+
+    pub fn confirm_settings_saved(&mut self) -> bool {
+        if !self.settings_block_exit() { return true; }
+        if matches!(self.config_status, ConfigStatus::Unsaved(_)) {
+            self.set_config_status(self.config_status.clone());
+            if let Some(notice) = &mut self.config_notice {
+                notice.dismissed = false;
+                notice.closing = true;
+            }
+            self.focus_config_notice(0);
+        } else if self.config_editor.save_failed() && !self.config_editor.saving() {
+            if let Some(page) = PAGES.iter().position(|page| *page == CONFIG_FILE) { self.open_settings_page(page); }
+            self.toast(t("Retry saving or discard your changes before closing.").into(), crate::app::TOAST);
+        } else {
+            self.toast(t("Saving configuration…").into(), crate::app::TOAST);
+        }
+        false
+    }
+
     pub fn set_config_status(&mut self, status: ConfigStatus) {
         if status.error().is_some() || status == ConfigStatus::Missing {
             let refused_again = self.config_status == ConfigStatus::Saving && matches!(status, ConfigStatus::Unsaved(_));
             if self.config_notice.as_ref().is_none_or(|notice| notice.status != status || refused_again && notice.dismissed) {
-                self.config_notice = Some(Notice { status: status.clone(), dismissed: false, focus: None, opened_at: self.clock(), lines: Vec::new(), widths: Vec::new() });
+                self.config_notice = Some(Notice { status: status.clone(), dismissed: false, closing: false, focus: None, opened_at: self.clock(), lines: Vec::new(), widths: Vec::new() });
             }
         } else if status != ConfigStatus::Saving {
             self.config_notice = None;
@@ -107,7 +138,7 @@ impl App {
 
     pub(crate) fn acknowledge_config_notice(&mut self) {
         let open = self.config_page_open();
-        if let Some(notice) = self.config_notice.as_mut() { notice.dismissed |= open; }
+        if let Some(notice) = self.config_notice.as_mut() { notice.dismissed |= open && notice.focus.is_none(); }
     }
 
     pub(crate) fn shown_config_notice(&self) -> Option<&Notice> {

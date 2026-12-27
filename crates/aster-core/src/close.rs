@@ -346,6 +346,7 @@ impl App {
                 }
             }
             CloseTarget::Window => {
+                if !self.confirm_settings_saved() { return; }
                 self.closing = Some(self.snapshot());
                 self.close_all();
                 self.push(Effect::Close);

@@ -316,6 +316,13 @@ impl<P: Platform> Handler<P> {
     }
 
     pub(super) fn quit_for_installation(&mut self) {
+        if self.windows.values_mut().any(|state| !state.app.confirm_settings_saved()) {
+            self.launches.deferred.retain(|text| text != aster_platform::INSTALLATION_QUIT);
+            self.launches.startup.take_if(|request| request.command == crate::cli::Command::InstallationQuit);
+            self.launches.resume();
+            self.waker.wake();
+            return;
+        }
         self.stop_forwarding();
         self.begin_closing(|_| true);
         self.phase = Phase::Uninstalling;

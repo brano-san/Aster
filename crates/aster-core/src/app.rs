@@ -576,6 +576,7 @@ pub struct App {
     pub(crate) workspace_offers: std::collections::VecDeque<crate::workspaces::WorkspaceOffer>,
     pub(crate) pending_closes: Vec<crate::undo_close::Pending>,
     pub(crate) delegated_window: bool,
+    pub(crate) close_empty_after_save: bool,
     pub(crate) undo_pressed: bool,
     pub(crate) tab_toast: Option<crate::notices::Toast>,
     pub(crate) update_notice: Option<crate::update::UpdateNotice>,
@@ -808,6 +809,7 @@ impl App {
             local_hms: |_| None,
             pending_closes: Vec::new(),
             delegated_window: false,
+            close_empty_after_save: false,
             undo_pressed: false,
             tab_toast: None,
             update_notice: None,
@@ -1618,7 +1620,7 @@ impl App {
             ToggleWindow => self.effects.push(Effect::ToggleWindow),
             ToggleMaximize => self.effects.push(Effect::ToggleMaximize),
             CloseWindow => self.request_close(crate::close::CloseTarget::Window),
-            Quit => self.effects.push(Effect::Quit),
+            Quit => if self.confirm_settings_saved() { self.effects.push(Effect::Quit); },
             RenameTab => self.start_rename(self.active),
             ToggleProfileSidebar => self.toggle_profile_sidebar(),
             RearrangePanes => self.toggle_rearrange(),
@@ -2285,8 +2287,14 @@ impl App {
         // Decide after queued launches have had a chance to populate the window.
         if self.delegated_window && !self.panes.values().any(|p| p.delegated) {
             self.delegated_window = false;
-            if self.panes.is_empty() && self.pending_closes.is_empty() && self.all_tabs().next().is_none() {
-                self.push(Effect::Close);
+            self.close_empty_after_save = true;
+        }
+        if self.close_empty_after_save {
+            if !self.panes.is_empty() || !self.pending_closes.is_empty() || self.all_tabs().next().is_some() {
+                self.close_empty_after_save = false;
+            } else if !self.saving_settings() {
+                self.close_empty_after_save = false;
+                if self.confirm_settings_saved() { self.push(Effect::Close); }
             }
         }
         if self.effects.is_empty() { return Vec::new(); }

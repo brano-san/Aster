@@ -139,6 +139,7 @@ impl SettingsWrites {
     }
 
     pub fn status(&self) -> ConfigStatus {
+        if self.pending() && self.error.is_none() { return ConfigStatus::Saving; }
         self.error.clone().map_or_else(|| self.read.clone(), ConfigStatus::Unsaved)
     }
 }

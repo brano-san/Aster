@@ -18,6 +18,40 @@ fn press(a: &mut App, button: Button) {
 }
 
 #[test]
+fn closing_reopens_a_dismissed_save_error_before_tearing_down_the_shell() {
+    let (mut a, mut gfx) = app();
+    let pane = a.focused_pane().unwrap();
+    a.set_config_status(ConfigStatus::Unsaved("denied".into()));
+    a.frame(&mut gfx, true);
+    press(&mut a, Button::Dismiss);
+    a.take_effects();
+    a.on_event(Event::CloseRequested);
+    a.frame(&mut gfx, true);
+    assert_eq!(a.focused_pane(), Some(pane));
+    assert_eq!(a.config_notice_focus(), Some(0));
+    assert!(a.shown_config_notice().unwrap().text().contains("before closing"));
+    assert!(!a.take_effects().iter().any(|effect| matches!(effect, Effect::Close | Effect::Kill { .. })));
+    press(&mut a, Button::Retry);
+    a.set_config_status(ConfigStatus::Saving);
+    a.on_event(Event::CloseRequested);
+    assert!(!a.take_effects().iter().any(|effect| matches!(effect, Effect::Close)));
+    a.set_config_status(ConfigStatus::Valid);
+    a.on_event(Event::CloseRequested);
+    assert!(a.take_effects().iter().any(|effect| matches!(effect, Effect::Close)));
+}
+
+#[test]
+fn closing_the_last_tab_or_quitting_does_not_drop_unsaved_settings() {
+    let (mut a, _) = app();
+    a.config.terminal.close_window_with_last_tab = true;
+    a.set_config_status(ConfigStatus::Unsaved("denied".into()));
+    a.run(Action::Quit);
+    a.close_tab(0);
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Quit | Effect::Close)));
+    assert!(a.shown_config_notice().is_some());
+}
+
+#[test]
 fn an_unreadable_config_leads_to_its_page_and_stays_quiet_after_that() {
     let (mut a, mut gfx) = app();
     let status = ConfigStatus::Unreadable("Line 6, column 13: no value".into());

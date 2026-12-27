@@ -33,6 +33,7 @@
 "A new file with the current settings is created the next time you change a setting." = "Новый файл с текущими настройками будет создан при следующем изменении любой настройки."
 "Changes to settings are not saved until the file is fixed." = "Изменения настроек не сохраняются, пока файл не исправлен."
 "Settings were not saved" = "Настройки не сохранены"
+"Retry saving or discard your changes before closing." = "Перед закрытием повторите сохранение или отмените изменения."
 "Open the config file" = "Открыть файл настроек"
 "Folder not found: {path}. The shell started in another folder." = "Папка не найдена: {path}. Оболочка запущена в другой папке."
 "The config file changed on disk" = "Файл настроек изменился на диске"

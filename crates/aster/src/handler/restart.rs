@@ -3,6 +3,10 @@ use super::*;
 impl<P: Platform> Handler<P> {
     pub(super) fn admit_restart(&mut self, cause: Restart) -> bool {
         if self.phase.leaving() { return false; }
+        if self.writes.pending() || self.writes.saving_raw() || self.windows.values().any(|state| state.app.settings_block_exit()) {
+            self.restart_error(cause, aster_core::settings::restart_unsaved());
+            return false;
+        }
         match self.launches.pause() {
             Admission::Ready => true,
             Admission::Quit => { self.quit_for_installation(); false }

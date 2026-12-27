@@ -759,6 +759,27 @@ fn refuse_settings(bench: &mut Bench, window: &Screen) -> Instant {
 }
 
 #[test]
+fn a_refused_write_keeps_the_window_open_until_retry_or_discard() {
+    for retry in [true, false] {
+        let mut bench = Bench::new();
+        let window = bench.open(1);
+        refuse_settings(&mut bench, &window);
+        assert!(!bench.handler.admit_restart(Restart::Settings(1)));
+        bench.handler.launches.deferred.push(aster_platform::INSTALLATION_QUIT.into());
+        bench.handler.quit_for_installation();
+        assert_eq!(bench.handler.launches.collect(), Admission::Ready);
+        bench.handler.event(&window, Event::CloseRequested);
+        assert!(!window.closed() && bench.handler.windows_open());
+        assert_eq!(bench.handler.config.terminal.scrollback_lines, 3000);
+        std::fs::remove_dir(bench.dir.join("config.toml.lock")).unwrap();
+        bench.handler.effect(&window, if retry { Effect::RetrySettings } else { Effect::DiscardSettings });
+        bench.finish_settings_work();
+        assert_eq!(bench.saved_lines() == 3000, retry);
+        bench.close(&window);
+    }
+}
+
+#[test]
 fn a_refused_settings_change_is_retried_once_by_the_timer() {
     for repaired in [true, false] {
         let mut bench = Bench::new();

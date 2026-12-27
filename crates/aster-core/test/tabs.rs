@@ -760,6 +760,22 @@ fn delegated_window_closes_after_the_last_console_unless_the_user_opened_a_tab()
 }
 
 #[test]
+fn an_empty_delegated_window_waits_for_the_save_and_rechecks_new_tabs() {
+    use crate::config_notice::ConfigStatus;
+    for (saved, new_tab) in [(true, false), (true, true), (false, false)] {
+        let mut a = app(0);
+        a.start_delegated_window("a".repeat(32));
+        a.set_config_status(ConfigStatus::Saving);
+        a.exited(a.focused_pane().unwrap(), None);
+        assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Close)));
+        if new_tab { a.open_default_tab(); }
+        a.set_config_status(if saved { ConfigStatus::Valid } else { ConfigStatus::Unsaved("locked".into()) });
+        assert_eq!(a.take_effects().iter().any(|e| matches!(e, Effect::Close)), saved && !new_tab);
+        assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Close)));
+    }
+}
+
+#[test]
 fn delegated_console_arriving_during_exit_keeps_the_window_alive() {
     let mut a = app(0);
     a.start_delegated_window("a".repeat(32));

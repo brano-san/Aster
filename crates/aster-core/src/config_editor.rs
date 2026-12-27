@@ -51,6 +51,7 @@ pub(crate) struct ConfigEditor {
     modified: bool,
     validation: Validation,
     saving: bool,
+    save_failed: bool,
     pub(crate) dragging: bool,
     feedback: Option<String>,
     paste_sequence: u64,
@@ -102,6 +103,7 @@ impl ConfigEditor {
         self.revision = self.revision.wrapping_add(1);
         self.feedback = None;
         self.modified = self.file.text() != self.normalized_base.as_ref().or(self.base.as_ref()).map_or("", String::as_str);
+        self.save_failed &= self.modified;
     }
 
     fn changed(&mut self) {
@@ -178,6 +180,12 @@ impl ConfigEditor {
     fn conflict(&self) -> bool {
         self.ready && self.available && self.base != self.latest
     }
+
+    pub(crate) fn saving(&self) -> bool { self.saving }
+
+    pub(crate) fn save_failed(&self) -> bool { self.save_failed }
+
+    fn can_reload(&self) -> bool { !self.saving && (self.conflict() || self.save_failed) }
 
     fn writable(&self, read_only: bool) -> bool {
         self.available && !read_only && !self.saving
@@ -279,7 +287,7 @@ impl ConfigLayout {
         let s = scale;
         let gap = 8.0 * s;
         let path = Rect::new(area.x, area.y, area.w, (6.0 + editor.path_rows.clamp(1, 3) as f32 * 16.0) * s);
-        let count = 4 + usize::from(editor.conflict());
+        let count = 4 + usize::from(editor.can_reload());
         let per_row: usize = if area.w >= 680.0 * s { 4 } else { 2 };
         let width = ((area.w - (per_row - 1) as f32 * gap) / per_row as f32).max(0.0);
         let button = |i: usize| Rect::new(
@@ -348,6 +356,7 @@ impl App {
 
     pub fn config_editor_failed(&mut self, error: String) {
         self.config_editor.saving = false;
+        self.config_editor.save_failed = self.config_editor.modified;
         self.config_editor.feedback = Some(error);
         self.dirty = true;
     }
@@ -465,7 +474,7 @@ impl App {
     fn config_buttons(&self) -> Vec<Button> {
         let located = self.config_path.is_some();
         let editor = &self.config_editor;
-        [(Button::Save, editor.can_save(self.config.read_only())), (Button::Defaults, true), (Button::Reveal, located), (Button::Open, located), (Button::Reload, editor.conflict())]
+        [(Button::Save, editor.can_save(self.config.read_only())), (Button::Defaults, true), (Button::Reveal, located), (Button::Open, located), (Button::Reload, editor.can_reload())]
             .into_iter().filter_map(|(button, enabled)| enabled.then_some(button)).collect()
     }
 
