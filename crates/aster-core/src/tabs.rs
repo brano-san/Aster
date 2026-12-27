@@ -1,7 +1,7 @@
 use crate::app::{App, Drag, Tab, SETTINGS_PANE};
 use crate::config::{Appearance, TabBarPosition, TabWidth};
 use crate::input::{Key, Mods};
-use crate::panes::{Node, Side};
+use crate::panes::{Node, PaneId, Side};
 use crate::rearrange::DropZone;
 use aster_gfx::render::Rect;
 
@@ -526,16 +526,35 @@ impl App {
         self.replace_pane_with(pane, shell);
     }
 
+    pub fn start_delegated_window(&mut self, token: String) {
+        self.open_delegated_console(token);
+        self.delegated_window = self.panes.values().any(|p| p.delegated);
+    }
+
     pub fn open_delegated_console(&mut self, token: String) {
         if !crate::default_terminal::valid_token(&token) {
             return;
         }
         let mut profile = crate::profile::Profile::new("run", crate::i18n::t("Console application"), "cmd.exe", &[]);
+        // Never restore this one-shot launch. Keep attachment errors visible.
         profile.hold = true;
-        self.insert_profile_tab(profile, None);
-        if let Some(launch) = self.tabs.get(self.active).and_then(|tab| self.panes.get_mut(&tab.focus)).and_then(|pane| pane.pending.as_mut()) {
+        profile.on_exit = crate::profile::OnExit::Auto;
+        let Some(focus) = self.insert_tab_in_folder(profile, None, None).map(|tab| tab.focus) else { return };
+        let Some(pane) = self.panes.get_mut(&focus) else { return };
+        if let Some(launch) = pane.pending.as_mut() {
+            pane.delegated = true;
             launch.delegation = Some(token);
         }
+    }
+
+    pub(crate) fn close_delegated_console(&mut self, pane: PaneId) {
+        // Return to the previous tab only if the console still has focus.
+        if self.tabs.get(self.active).is_some_and(|tab| tab.root == Node::Leaf(pane)) {
+            if let Some(index) = self.mru.order.get(1).and_then(|key| self.tabs.iter().position(|tab| tab.key == *key)) {
+                self.activate(index);
+            }
+        }
+        self.close_pane(pane);
     }
 
     pub(crate) fn cancel_tab_interactions(&mut self) {

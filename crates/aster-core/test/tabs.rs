@@ -705,16 +705,81 @@ fn command_tabs_use_the_cli_directory_and_leave_cd_arguments_unchanged() {
 }
 
 #[test]
-fn a_delegated_console_is_a_held_tab_with_a_one_shot_launch() {
-    let mut a = app(1);
+fn a_delegated_console_is_a_one_shot_launch_and_returns_to_the_previous_tab() {
+    let mut a = app(2);
+    a.activate(0);
+    let original = a.focused_pane();
     a.open_delegated_console("invalid".into());
-    assert_eq!(a.tab_count(), 1);
-    a.open_delegated_console("196e6dfa6258497b85681528382b6d17".into());
     assert_eq!(a.tab_count(), 2);
-    let pane = &a.panes[&a.focused_pane().unwrap()];
-    assert_eq!(pane.pending.as_ref().unwrap().delegation.as_deref(), Some("196e6dfa6258497b85681528382b6d17"));
-    assert!(pane.profile.hold);
-    assert_eq!(a.snapshot().tabs.len(), 1);
+    for code in [None, Some(0), Some(23)] {
+        a.open_delegated_console("196e6dfa6258497b85681528382b6d17".into());
+        let pane = a.focused_pane().unwrap();
+        assert_eq!(a.tab_count(), 3);
+        assert_eq!(a.panes.get_mut(&pane).unwrap().pending.take().unwrap().delegation.as_deref(), Some("196e6dfa6258497b85681528382b6d17"));
+        assert_eq!(a.snapshot().tabs.len(), 2);
+        a.exited(pane, code);
+        assert_eq!(a.focused_pane(), original);
+        assert_eq!(a.tab_count(), 2);
+        assert!(!a.panes.contains_key(&pane));
+        assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Close | Effect::Kill { .. })));
+    }
+}
+
+#[test]
+fn delegated_console_exit_respects_an_existing_empty_window_and_attachment_errors() {
+    let mut a = app(0);
+    a.open_delegated_console("a".repeat(32));
+    a.exited(a.focused_pane().unwrap(), None);
+    assert_eq!(a.tab_count(), 0);
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Close)));
+    a.open_delegated_console("b".repeat(32));
+    a.spawn_failed(a.focused_pane().unwrap(), "attachment failed");
+    assert_eq!(a.tab_count(), 1);
+}
+
+#[test]
+fn delegated_window_closes_after_the_last_console_unless_the_user_opened_a_tab() {
+    for keep in [false, true] {
+        let mut a = app(0);
+        a.start_delegated_window("a".repeat(32));
+        let first = a.focused_pane().unwrap();
+        a.open_delegated_console("b".repeat(32));
+        let second = a.focused_pane().unwrap();
+        a.exited(first, None);
+        assert_eq!(a.focused_pane(), Some(second));
+        assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Close)));
+        if keep { a.open_default_tab(); }
+        a.exited(second, Some(0));
+        assert_eq!(a.tab_count(), usize::from(keep));
+        assert_eq!(a.take_effects().iter().filter(|e| matches!(e, Effect::Close)).count(), usize::from(!keep));
+        if keep {
+            a.close_tab(0);
+            assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Close)));
+        }
+    }
+}
+
+#[test]
+fn delegated_console_arriving_during_exit_keeps_the_window_alive() {
+    let mut a = app(0);
+    a.start_delegated_window("a".repeat(32));
+    a.exited(a.focused_pane().unwrap(), None);
+    a.open_delegated_console("b".repeat(32));
+    assert!(!a.take_effects().iter().any(|e| matches!(e, Effect::Close)));
+    a.exited(a.focused_pane().unwrap(), None);
+    assert!(a.take_effects().iter().any(|e| matches!(e, Effect::Close)));
+}
+
+#[test]
+fn a_background_delegated_console_does_not_change_focus_on_exit() {
+    let mut a = app(1);
+    a.open_delegated_console("a".repeat(32));
+    let console = a.focused_pane().unwrap();
+    a.open_default_tab();
+    let active = a.focused_pane();
+    a.exited(console, None);
+    assert_eq!(a.tab_count(), 2);
+    assert_eq!(a.focused_pane(), active);
 }
 
 #[test]

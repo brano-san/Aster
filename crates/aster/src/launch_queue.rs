@@ -1,4 +1,5 @@
 use crate::cli::{Command, Request};
+use aster_core::session::WindowState;
 use aster_platform::instance::LaunchInbox;
 
 pub enum QueuedLaunch {
@@ -36,6 +37,14 @@ pub struct LaunchQueue {
 pub enum Admission { Ready, Pending, Quit }
 
 impl LaunchQueue {
+    pub fn take_startup(&mut self, pending: &mut Vec<WindowState>) -> (Option<WindowState>, Option<Request>) {
+        let request = self.startup.take().filter(|r| r.command != Command::Window);
+        // A console launched by Windows must leave all saved windows for the next normal start.
+        let delegated = matches!(request.as_ref().map(|r| &r.command), Some(Command::DelegatedConsole { .. }));
+        let saved = (!delegated && !pending.is_empty()).then(|| pending.remove(0));
+        (saved, request)
+    }
+
     pub fn collect(&mut self) -> Admission {
         for inbox in &self.inboxes {
             self.deferred.extend(inbox.messages.try_iter());

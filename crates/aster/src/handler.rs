@@ -446,6 +446,10 @@ fn serve_request(app: &mut App, request: crate::cli::Request) -> bool {
 }
 
 fn populate_window(app: &mut App, saved: Option<WindowState>, first: bool, request: Option<crate::cli::Request>, first_run: bool, queued: QueuedLaunch) {
+    if let Some(crate::cli::Request { command: crate::cli::Command::DelegatedConsole { token }, .. }) = request {
+        app.start_delegated_window(token);
+        return;
+    }
     let normal = matches!(queued, QueuedLaunch::None);
     match queued {
         QueuedLaunch::None => initialize_tabs(app, saved, first, request.as_ref().map(|r| &r.command)),
@@ -908,12 +912,6 @@ impl<P: Platform> Handler<P> {
         }
     }
 
-    fn take_window_startup(&mut self) -> (Option<WindowState>, Option<crate::cli::Request>) {
-        let saved = (!self.pending.is_empty()).then(|| self.pending.remove(0));
-        let request = self.launches.startup.take().filter(|r| r.command != crate::cli::Command::Window);
-        (saved, request)
-    }
-
     fn reject_open(&mut self, job: crate::window_requests::Request) {
         let source = job.reject(&mut self.pending);
         if let Some(state) = self.windows.get_mut(&source) {
@@ -960,7 +958,8 @@ impl<P: Platform> Handler<P> {
             self.recent.clear();
             self.recent_folders.clear();
         }
-        let (saved, request) = self.take_window_startup();
+        let (saved, request) = self.launches.take_startup(&mut self.pending);
+        let restoring = saved.is_some();
         let docked = self.dock_spec().is_some();
         if let Some(state) = self.windows.get_mut(&window.id()) {
             state.app.dismiss_config_unlock();
@@ -982,7 +981,7 @@ impl<P: Platform> Handler<P> {
             }
             let dark = state.app.is_dark();
             window.set_dark(dark);
-            self.open_pending_windows(window, dark, true);
+            if restoring { self.open_pending_windows(window, dark, true); }
             self.apply_window_prefs(window);
             window.request_redraw();
         }
@@ -3303,6 +3302,7 @@ impl<P: Platform> WindowHandler<P::Windows> for Handler<P> {
             }
         }
         let mut hidden = false;
+        let mut restoring = false;
         let mut pane_move = None;
         let mut launch = None;
         if first && job.is_none() && self.waiting_queries.first().is_some_and(|q| matches!(serde_json::from_str(&q.request),
@@ -3313,7 +3313,8 @@ impl<P: Platform> WindowHandler<P::Windows> for Handler<P> {
             app.prompt_config_unlock();
             if !self.waiting_queries.is_empty() { self.waker.wake(); }
         } else {
-            let (saved, request) = if first && job.is_none() { self.take_window_startup() } else { (None, None) };
+            let (saved, request) = if first && job.is_none() { self.launches.take_startup(&mut self.pending) } else { (None, None) };
+            restoring = saved.is_some();
             hidden = request.as_ref().is_some_and(|r| r.command == crate::cli::Command::Hidden);
             let content = job.map(|job| job.content);
             match content {
@@ -3356,7 +3357,7 @@ impl<P: Platform> WindowHandler<P::Windows> for Handler<P> {
             if !self.move_window_pane(source, window.id(), pane) { self.windows.get_mut(&window.id()).unwrap().app.open_default_tab(); }
         }
         if first && self.config_startup != ConfigStartup::Prompt {
-            self.open_pending_windows(window, dark, !hidden);
+            if restoring { self.open_pending_windows(window, dark, !hidden); }
             self.applied = Default::default();
             self.waker.wake();
             self.apply_window_prefs(window);
