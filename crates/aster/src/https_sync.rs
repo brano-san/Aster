@@ -193,8 +193,9 @@ fn pass(path: &Path, access: &Mutex<crate::config_file::ConfigAccess>, machine: 
     let withheld = waits && base.is_some_and(|base| (remote.is_none() || base.tag == tag) && crate::sync::withheld(base.refused, base.saved, now));
     let untagged = waits && direction == sync::Direction::Upload && remote.is_some() && tag.is_none();
     let mut refused = withheld;
-    if let Some(doc) = remote.as_ref().filter(|_| waits && !withheld && direction == sync::Direction::Conflict) {
-        let probe = request("PUT", vec![("If-None-Match".into(), "*".into()), ("Content-Type".into(), "application/toml; charset=utf-8".into())], doc.text.as_bytes())?;
+    if let Some((doc, version)) = remote.as_ref().zip(tag.as_ref()).filter(|_| waits && !withheld && direction == sync::Direction::Conflict) {
+        let headers = vec![("If-Match".into(), version.clone()), ("If-None-Match".into(), "*".into()), ("Content-Type".into(), "application/toml; charset=utf-8".into())];
+        let probe = request("PUT", headers, doc.text.as_bytes())?;
         refused = crate::sync::declined(&if probe.0 == 412 { Ok(()) } else { Err(Issue::Http(probe.0)) });
     }
     let mut offered = refused && direction == sync::Direction::Upload;

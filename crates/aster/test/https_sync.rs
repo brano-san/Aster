@@ -22,6 +22,42 @@ fn conditional_updates_report_the_current_etag_after_a_precondition_failure() {
 }
 
 #[test]
+fn a_conflict_without_a_strong_tag_does_not_probe_with_a_put() {
+    let fixture = Fixture::new("weak-conflict");
+    fixture.set_remote(0.9);
+    for tag in [None, Some("W/\"weak\"")] {
+        let methods = RefCell::new(Vec::new());
+        let report = exchange(&fixture.config(), &Mutex::default(), "Desk", &fixture.prefs, Operation::Automatic, |method, _, _| {
+            methods.borrow_mut().push(method.to_owned());
+            let headers = tag.map(|value| ("ETag".into(), value.into())).into_iter().collect();
+            Ok((200, headers, fixture.stored.borrow().as_ref().unwrap().0.as_bytes().to_vec()))
+        });
+        assert!(matches!(report, Err(Issue::HttpConflict(None))));
+        assert_eq!(*methods.borrow(), ["GET"]);
+    }
+}
+
+#[test]
+fn a_probe_checks_the_version_even_if_the_server_ignores_if_none_match() {
+    let fixture = Fixture::new("probe-race");
+    fixture.set_remote(0.8);
+    let report = exchange(&fixture.config(), &Mutex::default(), "Desk", &fixture.prefs, Operation::Automatic, |method, headers, body| {
+        let (snapshot, version) = fixture.stored.borrow().clone().unwrap();
+        let tag = format!("\"{version}\"");
+        if method == "GET" {
+            fixture.set_remote(0.9);
+            return Ok((200, vec![("ETag".into(), tag)], snapshot.into_bytes()));
+        }
+        assert!(headers.contains(&("If-None-Match".into(), "*".into())));
+        if headers.iter().any(|(name, value)| name == "If-Match" && *value != tag) { return Ok((412, vec![], vec![])); }
+        fixture.store(String::from_utf8(body.to_vec()).unwrap());
+        Ok((200, vec![], vec![]))
+    });
+    assert_eq!(report.err(), Some(Issue::HttpConflict(Some("\"1\"".into()))));
+    assert_eq!((fixture.local(), fixture.remote()), (0.4, 0.9));
+}
+
+#[test]
 fn sync_rejections_keep_their_kind_until_display() {
     assert!(matches!(read(&|_, _, _| Ok((200, vec![], vec![255]))), Err(Issue::Encoding)));
     assert!(matches!(read(&|_, _, _| Ok((403, vec![], vec![]))), Err(Issue::Http(403))));
@@ -133,7 +169,7 @@ impl Fixture {
                 return Ok(text.map_or((404, vec![], vec![]), |text| (200, fields(tag), text)));
             }
             let expected = headers.iter().find(|(name, _)| name == "If-Match").map(|(_, value)| value.clone());
-            if expected != tag { return Ok((412, vec![], vec![])); }
+            if expected != tag || tag.is_some() && headers.contains(&("If-None-Match".into(), "*".into())) { return Ok((412, vec![], vec![])); }
             if answer == Answer::Refused { return Ok((500, vec![], vec![])); }
             self.store(String::from_utf8(body.to_vec()).unwrap());
             if answer == Answer::Lost { return Err(Issue::Transport); }

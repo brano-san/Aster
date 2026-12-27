@@ -330,6 +330,7 @@ impl World {
             if method == "GET" { return Ok(self.stored(machine).map_or((404, vec![], vec![]), |text| (200, fields(self.tag()), text.into_bytes()))); }
             self.writes.set(self.writes.get() + 1);
             if self.machines[machine].closed { return Ok((405, vec![], vec![])); }
+            if self.tag().is_some() && headers.contains(&("If-None-Match".into(), "*".into())) { return Ok((412, vec![], vec![])); }
             if headers.iter().find(|(name, _)| name == "If-Match").map(|(_, value)| value.clone()) != self.tag() { return Ok((412, vec![], vec![])); }
             self.put(NAME, String::from_utf8(body.to_vec()).unwrap());
             if lost { return Err(Issue::Transport); }
