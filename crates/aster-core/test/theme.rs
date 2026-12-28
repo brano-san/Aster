@@ -5,6 +5,14 @@ fn gray(value: u8) -> Rgb {
 }
 
 #[test]
+fn default_dark_bright_black_is_readable_but_quieter_than_regular_text() {
+    let palette = Palette::DARK;
+    let gray = palette.indexed(8);
+    assert!(contrast_ratio(gray, palette.background) >= 7.0);
+    assert!(luminance(gray) < luminance(palette.foreground));
+}
+
+#[test]
 fn wcag_reference_colors() {
     assert!((contrast_ratio(gray(0), gray(255)) - 21.0).abs() < 0.001);
     assert!((luminance(Rgb { r: 255, g: 0, b: 0 }) - 0.2126).abs() < 0.0001);

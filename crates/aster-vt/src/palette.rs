@@ -50,7 +50,7 @@ impl Palette {
             rgb(0xe86aff),
             rgb(0x82fff7),
             rgb(0xdedacf),
-            rgb(0x313131),
+            rgb(0xa3a3a3),
             rgb(0xf58c80),
             rgb(0xddf88f),
             rgb(0xeee5b2),
