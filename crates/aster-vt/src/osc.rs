@@ -63,6 +63,19 @@ pub(crate) struct Envelope {
     private: bool,
 }
 
+fn guard_color_lengths(payload: &mut [u8]) {
+    let mut fields = payload.split_mut(|&b| b == b';');
+    let Some(command) = fields.next() else { return };
+    let code = command.iter().filter(|&&b| b >= b' ');
+    let indexed = code.clone().eq(b"4");
+    if !indexed && !code.clone().eq(b"10") && !code.clone().eq(b"11") && !code.eq(b"12") { return; }
+    for (index, field) in fields.enumerate() {
+        if field.len() <= 13 || indexed && index % 2 == 0 { continue; }
+        let mut bytes = field.iter().filter(|&&b| b >= b' ');
+        if bytes.next() == Some(&b'#') && bytes.nth(12).is_some() { field.fill(b' '); }
+    }
+}
+
 impl Envelope {
     pub(crate) fn escape_pending(&self) -> bool { self.escape }
 
@@ -92,6 +105,7 @@ impl Envelope {
                 if self.discarded || matches!(b, 24 | 26) {
                     emit(if b == 27 { b"\x18\x1b" } else { b"\x18" }, private);
                 } else {
+                    guard_color_lengths(&mut self.pending[1..]);
                     self.pending.push(b);
                     emit(&self.pending, self.private || private);
                 }

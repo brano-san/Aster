@@ -207,6 +207,19 @@ fn sticky_command_hides_in_short_panes_and_for_long_input() {
 }
 
 #[test]
+fn overlong_hex_colors_leave_valid_neighbors_and_following_text_intact() {
+    let (mut t, _) = term(20, 3);
+    let invalid = format!("#{}", "0".repeat(54));
+    let commands = format!("\x1b]\x014;1;{invalid};2;#123456789abc\x07\x1b]10;#112233;\x02{invalid}\x1b\\ok");
+    for chunk in commands.as_bytes().chunks(3) { t.feed(chunk); }
+    assert_eq!(t.colors()[1], None);
+    assert_eq!(t.colors()[2], Some(Rgb { r: 0x12, g: 0x56, b: 0x9a }));
+    assert_eq!(t.colors()[NamedColor::Foreground], Some(Rgb { r: 0x11, g: 0x22, b: 0x33 }));
+    assert_eq!(t.colors()[NamedColor::Background], None);
+    assert!(t.screen_text().starts_with("ok"));
+}
+
+#[test]
 fn color_queries_use_the_active_scheme_and_overrides_in_wire_order() {
     let (mut term, events) = term(20, 3);
     term.set_palette(Palette::LIGHT);
