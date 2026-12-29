@@ -13,6 +13,16 @@ fn default_dark_bright_black_is_readable_but_quieter_than_regular_text() {
 }
 
 #[test]
+fn see_through_backgrounds_move_towards_neutral_gray() {
+    assert_eq!(see_through(gray(23), 255), gray(23));
+    assert_eq!(see_through(gray(23), 0), gray(128));
+    let faded = see_through(gray(23), 204);
+    let ink = ensure_contrast(gray(0x31), faded, 4.5);
+    assert!(contrast_ratio(ink, faded) >= 4.5);
+    assert!(luminance(ink) > luminance(ensure_contrast(gray(0x31), gray(23), 4.5)));
+}
+
+#[test]
 fn wcag_reference_colors() {
     assert!((contrast_ratio(gray(0), gray(255)) - 21.0).abs() < 0.001);
     assert!((luminance(Rgb { r: 255, g: 0, b: 0 }) - 0.2126).abs() < 0.0001);

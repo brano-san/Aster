@@ -28,6 +28,7 @@ pub(crate) struct Style {
     pub(crate) fit_icons: bool,
     pub(crate) blend: aster_gfx::text_blend::TextBlend,
     pub(crate) contrast: f32,
+    pub(crate) background_alpha: u8,
     pub(crate) atlas: u64,
     pub(crate) search_colors: [Rgb;2],
 }

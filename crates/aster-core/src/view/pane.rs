@@ -458,6 +458,8 @@ impl App {
         let mut cache = std::mem::take(&mut self.panes.get_mut(&id).unwrap().row_cache);
         let cache_enabled = !crate::row_cache::full_redraw() && stamp.is_none() && (self.overview.is_none() || self.frame_cells.overview_remaining > 0);
         if self.overview.is_some() { self.frame_cells.overview_remaining = self.frame_cells.overview_remaining.saturating_sub(1); }
+        let background_alpha = if default_bg == self.palette.background { (self.theme.background.0 >> 24) as u8 } else { 255 };
+        let see_through_bg = crate::theme::see_through(default_bg, background_alpha);
         let mut blend = self.config.font.text_blend();
         if image || self.theme.background.0 >> 24 < 255 { blend.mode = aster_gfx::text_blend::Blending::Linear; }
         let style = crate::row_cache::Style {
@@ -465,7 +467,7 @@ impl App {
             fit_icons: self.config.font.fit_icons,
             metrics: m, inner, clip: Rect::new(left,rect.y,(rect.right()-left).max(0.0),rect.h), palette,
             overrides: std::array::from_fn(|i| overrides[i]), size: t.size(), offset: t.display_offset(),
-            ligatures: self.config.terminal.ligatures, contrast: self.config.terminal.minimum_contrast_ratio, atlas: g.atlas_generation(), search_colors: [theme.search_match,theme.search_current],
+            ligatures: self.config.terminal.ligatures, contrast: self.config.terminal.minimum_contrast_ratio, background_alpha, atlas: g.atlas_generation(), search_colors: [theme.search_match,theme.search_current],
         };
         let scrolled = !screen_mask && cache.scroll_to(style.offset);
         let reset_rows = cache.prepare(style, cache_enabled);
@@ -665,8 +667,12 @@ impl App {
                         backdrop = if current { selection_bg } else { crate::theme::mix(backdrop, theme.search_match, 0x58 as f32 / 255.0) };
                     }
                     let backdrop = if at_cursor { crate::theme::mix(backdrop, cursor_color, cursor_alpha) } else { backdrop };
-                    let ink = rgb(contrasted(&mut contrast, fg, backdrop, min_contrast));
-                    if ligatures && aster_gfx::boxdraw::is_procedural(c) {
+                    let procedural = aster_gfx::boxdraw::is_procedural(c);
+                    let ink = if procedural { rgb(fg) } else {
+                        let behind = if backdrop == default_bg { see_through_bg } else { backdrop };
+                        rgb(contrasted(&mut contrast, fg, behind, min_contrast))
+                    };
+                    if ligatures && procedural {
                         run.flush(g);
                     }
                     let width = if flags.contains(Flags::WIDE_CHAR) { 2.0 * m.w } else { m.w };

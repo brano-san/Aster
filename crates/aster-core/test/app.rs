@@ -5303,3 +5303,23 @@ fn a_closed_pane_takes_its_overlay_along() {
         assert_eq!(a.overlay.take().is_some(), stays, "{kind:?}");
     }
 }
+
+#[test]
+fn default_contrast_lifts_dark_command_flags_but_keeps_block_graphics() {
+    let (mut app, mut gfx) = app();
+    app.config.appearance.animations = crate::config::Animations::Off;
+    app.open_default_tab();
+    app.frame(&mut gfx, false);
+    let terminal = app.focused_terminal().unwrap();
+    let dark = crate::theme::color(aster_vt::Rgb { r: 0x31, g: 0x31, b: 0x31 });
+    let count = |app: &mut App, gfx: &mut Gfx<_>, bytes: &[u8]| {
+        terminal.lock().feed(b"\x1b[2J\x1b[H\x1b[38;2;49;49;49m");
+        terminal.lock().feed(bytes);
+        app.frame(gfx, false);
+        gfx.dl.instances.iter().filter(|i| i.color == dark.0).count()
+    };
+    assert_eq!(count(&mut app, &mut gfx, b"-fsSL"), 0);
+    assert!(count(&mut app, &mut gfx, "▀▀".as_bytes()) >= 2);
+    app.config.terminal.minimum_contrast_ratio = 1.0;
+    assert!(count(&mut app, &mut gfx, b"-fsSL") >= 5);
+}

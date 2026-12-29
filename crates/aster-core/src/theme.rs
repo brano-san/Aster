@@ -53,6 +53,11 @@ fn contrast_ratio(a: Rgb, b: Rgb) -> f32 {
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
+pub(crate) fn see_through(bg: Rgb, alpha: u8) -> Rgb {
+    let unknown = Rgb { r: 128, g: 128, b: 128 };
+    mix(bg, unknown, f32::from(255 - alpha) / 255.0)
+}
+
 pub fn ensure_contrast(fg: Rgb, bg: Rgb, ratio: f32) -> Rgb {
     if ratio <= 1.0 || !ratio.is_finite() || contrast_ratio(fg, bg) >= ratio {
         return fg;

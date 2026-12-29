@@ -291,7 +291,7 @@ impl Default for Terminal {
             font_weight_bold: 700,
             fallback_font: String::new(),
             ligatures: false,
-            minimum_contrast_ratio: 1.0,
+            minimum_contrast_ratio: 4.5,
             font_size: 14.0,
             line_padding: 0.0,
             padding_top: 6.0,
